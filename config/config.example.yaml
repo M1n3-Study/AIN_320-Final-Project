@@ -1,0 +1,46 @@
+# Smart Image Organizer — example settings
+# Copy to config/config.yaml (git-ignored) and adjust.
+# During development, point everything at data/ — never at real user folders.
+
+library: data/library            # one sub-folder per category
+unsorted_folder: _Unsorted       # inside the library
+
+sources:
+  - path: data/sample_sources/Downloads
+    mode: watch                  # watch | scan
+    recursive: false
+    action: move                 # move | copy
+    enabled: true
+  - path: data/sample_sources/Desktop
+    mode: watch
+    recursive: false
+    action: move
+    enabled: true
+  # Real examples for later:
+  # - path: ~/Downloads
+  # - path: ~/Desktop
+  # - path: ~/Pictures/Screenshots
+  # - path: ~/Downloads/Telegram Desktop   # action: copy (app expects the file to stay)
+
+exclude:
+  hidden: true
+  min_image_size_px: 64          # ignore icons
+  temp_extensions: [.crdownload, .part, .tmp, .download]
+
+model:
+  backbone: mobilenet_v3_large   # mobilenet_v3_large | efficientnet_b0 | resnet50 | clip_vit_b32
+  image_size: 224
+  device: auto                   # auto | cpu | cuda | mps
+
+decision:
+  scoring: best_match            # best_match | top_k | centroid
+  top_k: 3
+  high_threshold: 0.75           # tune in notebooks/03_threshold_tuning
+  low_threshold: 0.55
+  min_margin: 0.05               # lead over the 2nd category
+  fusion_weight: 1.0             # 1.0 = similarity only (Level 0)
+  min_category_size: 3           # images needed before a category is used for auto-sorting
+
+safety:
+  first_scan_dry_run: true
+  never_overwrite: true

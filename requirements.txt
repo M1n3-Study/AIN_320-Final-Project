@@ -1,0 +1,23 @@
+# Core
+torch
+torchvision
+pillow
+numpy
+watchdog
+typer
+rich
+pyyaml
+imagehash
+scikit-learn
+
+# Development, notebooks, report
+pytest
+matplotlib
+jupyter
+nbstripout
+
+# Optional (uncomment if needed)
+# pillow-heif        # iPhone HEIC images
+# open_clip_torch    # CLIP backbone / name suggestions
+# faiss-cpu          # very large libraries
+# pyinstaller        # single-file executable for the demo
