@@ -475,7 +475,7 @@ v3+ retrained with new data, corrections, new categories
 | `notebooks/` | Experiments and report figures |
 | `data/` | Library, test set, sample sources (not in Git) |
 | `models/` | Model registry (not in Git) |
-| `reports/figures/` | Report charts |
+| `reports/experiment/` | Report charts and metrics (`imgsort report`, `imgsort compare`) |
 
 ### 8.2 Notebooks vs. Python files
 

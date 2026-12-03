@@ -43,3 +43,14 @@ Thumbs.db
 # Presentation notes (kept locally, not submitted)
 SLIDE.md
 CLAUDE.md
+
+# Written report and its template (submitted separately)
+report.docx
+report_template.docx
+
+# Office lock / temp files (created while a document is open)
+~$*
+.~lock.*#
+
+# Unused empty folder
+reports/figures/
