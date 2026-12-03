@@ -41,7 +41,7 @@ Cats = 0.91   Cars = 0.42   Food = 0.38
 | Language / framework | **Python 3.10+, PyTorch + torchvision** | Standard for transfer learning. Pretrained models available |
 | Core approach | **Similarity first** (pretrained embeddings + cosine similarity) | Works immediately with few examples. New categories need no retraining |
 | Transfer learning | **Level 0 → 1 → 2** (see below) | Starts working with no training, then improves |
-| Training location | **Local laptop.** Level 2 optionally on a free GPU (Colab / Kaggle) | Level 0/1 are cheap on any laptop |
+| Training location | **Local laptop GPU (RTX 4050) for all levels.** Colab / Kaggle only as a fallback | Level 0/1 are cheap on any laptop. Level 2 takes minutes on the local GPU |
 | Unknown images | **Threshold + margin → `_Unsorted/` → interactive review → new category**, plus clustering of unsorted images | A classifier alone always guesses one of the known labels |
 | Code organisation | **`.py` package for the app, `.ipynb` notebooks for experiments only** | Notebooks are good for exploring, but poor for apps, tests and Git |
 | Privacy | **Fully offline** | No image leaves the computer |
@@ -53,7 +53,7 @@ Cats = 0.91   Cars = 0.42   Food = 0.38
 |---|---|---|
 | **0** Pretrained only | Nothing. Embeddings + similarity | Embedding the library once: minutes |
 | **1** New head | A small classifier trained on **cached embeddings** | **Seconds to a few minutes** |
-| **2** Fine-tuning | Head + top backbone layers on images | Tens of minutes to about an hour (optional, or on a free GPU) |
+| **2** Fine-tuning | Head + top backbone layers on images | About **5–20 minutes** on the local RTX 4050 (tens of minutes to an hour on CPU only) |
 
 Training **from scratch** is out of scope. It is far too costly for a laptop and unnecessary.
 
@@ -136,9 +136,11 @@ Notebooks **import from `src/imgsort`**. They never contain logic the app depend
 
 ## 5. Requirements
 
-**Hardware:** any modern 4-core CPU, 8 GB RAM (16 GB recommended), ~5 GB free disk. A GPU (NVIDIA CUDA or Apple Silicon) is optional and only speeds up Level 2 training.
+**Hardware:** any modern 4-core CPU, 8 GB RAM (16 GB recommended). Development machine: laptop with an **NVIDIA GeForce RTX 4050 Laptop GPU (6 GB VRAM)**, used for embedding and all training levels. The app still runs on CPU only (slower).
 
-**Software:** Python 3.10+, Git, a virtual environment (venv/conda), VS Code or PyCharm, a terminal.
+**Storage:** the Python environment with CUDA PyTorch takes about **6–7 GB**. Keep **12–15 GB free during installation** (pip downloads and caches). Add space for the image library, test set and saved models.
+
+**Software:** Python 3.10+, Git, a virtual environment (venv/conda), VS Code or PyCharm, a terminal. A **recent NVIDIA driver** is required for the GPU. A separate **CUDA Toolkit is not needed**: the CUDA build of PyTorch ships its own CUDA runtime.
 
 **Main libraries:**
 
@@ -163,7 +165,46 @@ Notebooks **import from `src/imgsort`**. They never contain logic the app depend
 
 ---
 
-## 6. Development roadmap
+## 6. Setup
+
+Run the steps in this order. Installing the CUDA build of PyTorch **before** the project makes sure pip does not pull the CPU-only build.
+
+```bash
+# 1. Check the NVIDIA driver (must list the RTX 4050)
+nvidia-smi
+
+# 2. Virtual environment
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+python -m pip install --upgrade pip
+
+# 3. CUDA build of PyTorch FIRST (check pytorch.org "Get Started" for the current command)
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+
+# 4. Confirm the GPU is visible: must print True and the GPU name
+python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+
+# 5. The project and dev tools (keeps the CUDA torch already installed)
+pip install -e ".[dev]"
+
+# 6. Settings and notebook hygiene
+cp config/config.example.yaml config/config.yaml
+nbstripout --install
+
+# 7. Tests (run on CPU; no GPU needed)
+pytest
+```
+
+**GPU training tips (6 GB VRAM):**
+- Keep **mixed precision** on (`training.mixed_precision: true`). It roughly halves memory use and speeds up training.
+- Start with `training.batch_size: 64`. If you get a CUDA out-of-memory error, halve it (32, then 16).
+- Plug the laptop into power. On battery the GPU is throttled.
+- Close other GPU-heavy programs (games, video editors, other notebooks) while training.
+- If data loading is the bottleneck (GPU usage low), raise `training.num_workers`. On Windows, use `0` if workers cause errors.
+
+---
+
+## 7. Development roadmap
 
 | Phase | Scope | Level |
 |---|---|---|
@@ -175,7 +216,7 @@ Notebooks **import from `src/imgsort`**. They never contain logic the app depend
 
 ---
 
-## 7. Evaluation plan
+## 8. Evaluation plan
 
 - **Accuracy:** % of test images sorted into the correct folder
 - **Confusion matrix:** which categories are mixed up
@@ -188,16 +229,15 @@ Notebooks **import from `src/imgsort`**. They never contain logic the app depend
 
 ---
 
-## 8. Remaining open questions
+## 9. Decisions made
 
-1. Which categories and datasets will be used?
-2. Default source folders, and which ones use **copy** instead of **move**?
-3. Which OS is supported first?
-4. Is Level 2 fine-tuning required by the course, or optional?
-5. Is CLIP allowed or wanted as a backbone (better semantic similarity, larger model)?
+1. **Dataset:** a partial Food-101 library plus unseen categories as unknowns, built by `tools/prepare_experiment.py` (`config/experiment.yaml`). Results in `reports/experiment/`.
+2. **Backbones:** MobileNetV3-Large (default), EfficientNet-B0 and ResNet-50 compared. CLIP ViT-B/32 is supported as an option (`model.backbone: clip_vit_b32`).
+3. **Sources:** each source chooses `move` or `copy` in config. Use `copy` for folders where an app expects the file to stay (e.g. Telegram downloads).
+4. **OS:** cross-platform (Linux, Windows with `setup.bat`, macOS).
 
 ---
 
-## 9. Working with Claude Code
+## 10. Working with Claude Code
 
-This repository is prepared for development with Claude Code on a local machine. Claude Code reads **[CLAUDE.md](CLAUDE.md)** automatically. It summarises the design, the rules (e.g. never touch real user folders during development), and the order of the phases. Start with Phase 1.
+This repository is prepared for development with Claude Code on a local machine. Claude Code reads **[CLAUDE.md](CLAUDE.md)** automatically. It summarises the design, the rules (e.g. never touch real user folders during development), and the order of the phases. All five phases are implemented.

@@ -3,6 +3,8 @@
 # During development, point everything at data/ — never at real user folders.
 
 library: data/library            # one sub-folder per category
+models_dir: models               # trained models + registry.json (not inside the library)
+test_set: data/test_set          # optional: <Category>/ folders + _unknown/ for evaluate
 unsorted_folder: _Unsorted       # inside the library
 
 sources:
@@ -40,6 +42,33 @@ decision:
   min_margin: 0.05               # lead over the 2nd category
   fusion_weight: 1.0             # 1.0 = similarity only (Level 0)
   min_category_size: 3           # images needed before a category is used for auto-sorting
+  min_probability: 0.5           # Level 1+: classifier must be this sure to auto-sort
+
+training:
+  batch_size: 64                 # fits 6 GB VRAM with mixed precision; halve on CUDA out-of-memory
+  epochs: 10                     # maximum passes over the data
+  early_stopping_patience: 3     # stop after this many epochs without validation improvement
+  mixed_precision: true          # automatic mixed precision on CUDA (ignored on CPU)
+  unfreeze_blocks: 2             # Level 2: top backbone blocks to unfreeze
+  lr_head: 1.0e-3
+  lr_backbone: 1.0e-4            # smaller rate for unfrozen backbone blocks
+  num_workers: 4                 # data-loading workers; use 0 on Windows if they cause errors
+  min_images_per_category: 10    # smaller categories are not trained (similarity only)
+  correction_weight: 2.0         # weight of images you sorted by hand (review, cluster)
+  val_fraction: 0.15             # stable split by path hash
+  test_fraction: 0.15
+
+duplicates:
+  detect_near: true              # also catch resized / re-compressed copies (perceptual hash)
+  near_max_distance: 4           # max differing bits of the 64-bit perceptual hash (0–64)
+
+clustering:
+  max_distance: 0.7              # cosine distance (1 - similarity) below which images are grouped
+  min_group_size: 3              # smaller groups are not proposed as categories
+
+watch:
+  settle_seconds: 2.0            # a file must stop changing this long before it is sorted
+  poll_interval: 1.0             # seconds between queue checks
 
 safety:
   first_scan_dry_run: true

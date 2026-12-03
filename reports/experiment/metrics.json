@@ -1,0 +1,240 @@
+{
+  "model": "level0",
+  "model_version": "mobilenet_v3_large/IMAGENET1K_V2/s224",
+  "thresholds": {
+    "low": 0.25,
+    "high": 0.4,
+    "min_margin": 0.1,
+    "scoring": "centroid"
+  },
+  "library_images": 180,
+  "library_test_split": {
+    "similarity_only": {
+      "images": 38,
+      "top1_accuracy": 1.0,
+      "auto_correct": 36,
+      "auto_wrong": 0,
+      "to_unsorted": 2,
+      "auto_precision": 1.0,
+      "labels": [
+        "Cats",
+        "Dogs",
+        "Foods"
+      ],
+      "confusion": [
+        [
+          13,
+          0,
+          0
+        ],
+        [
+          0,
+          13,
+          0
+        ],
+        [
+          0,
+          0,
+          12
+        ]
+      ]
+    },
+    "active": {
+      "images": 38,
+      "top1_accuracy": 1.0,
+      "auto_correct": 36,
+      "auto_wrong": 0,
+      "to_unsorted": 2,
+      "auto_precision": 1.0,
+      "labels": [
+        "Cats",
+        "Dogs",
+        "Foods"
+      ],
+      "confusion": [
+        [
+          13,
+          0,
+          0
+        ],
+        [
+          0,
+          13,
+          0
+        ],
+        [
+          0,
+          0,
+          12
+        ]
+      ]
+    }
+  },
+  "external_test_set": {
+    "similarity_only": {
+      "images": 90,
+      "top1_accuracy": 1.0,
+      "auto_correct": 84,
+      "auto_wrong": 0,
+      "to_unsorted": 6,
+      "auto_precision": 1.0,
+      "labels": [
+        "Cats",
+        "Dogs",
+        "Foods"
+      ],
+      "confusion": [
+        [
+          30,
+          0,
+          0
+        ],
+        [
+          0,
+          30,
+          0
+        ],
+        [
+          0,
+          0,
+          30
+        ]
+      ]
+    },
+    "active": {
+      "images": 90,
+      "top1_accuracy": 1.0,
+      "auto_correct": 84,
+      "auto_wrong": 0,
+      "to_unsorted": 6,
+      "auto_precision": 1.0,
+      "labels": [
+        "Cats",
+        "Dogs",
+        "Foods"
+      ],
+      "confusion": [
+        [
+          30,
+          0,
+          0
+        ],
+        [
+          0,
+          30,
+          0
+        ],
+        [
+          0,
+          0,
+          30
+        ]
+      ]
+    },
+    "unknown_detection": {
+      "images": 60,
+      "similarity_only": 1.0,
+      "active": 1.0
+    },
+    "unknown_auc": 1.0
+  },
+  "level2_training": {
+    "model": "v2",
+    "history": [
+      {
+        "epoch": 1,
+        "train_loss": 1.0725100375058358,
+        "val_accuracy": 0.6071428571428571,
+        "seconds": 10.883717180999156
+      },
+      {
+        "epoch": 2,
+        "train_loss": 0.8733697889143961,
+        "val_accuracy": 0.8571428571428571,
+        "seconds": 0.5089485419994162
+      },
+      {
+        "epoch": 3,
+        "train_loss": 0.6940437440286603,
+        "val_accuracy": 0.8928571428571429,
+        "seconds": 0.5128195999986929
+      },
+      {
+        "epoch": 4,
+        "train_loss": 0.550064720605549,
+        "val_accuracy": 0.9285714285714286,
+        "seconds": 0.505820649999805
+      },
+      {
+        "epoch": 5,
+        "train_loss": 0.4266867329154098,
+        "val_accuracy": 0.9285714285714286,
+        "seconds": 0.5244147070006875
+      },
+      {
+        "epoch": 6,
+        "train_loss": 0.3373608892424065,
+        "val_accuracy": 1.0,
+        "seconds": 0.49318368100102816
+      },
+      {
+        "epoch": 7,
+        "train_loss": 0.25094099238253476,
+        "val_accuracy": 1.0,
+        "seconds": 0.5119126889985637
+      },
+      {
+        "epoch": 8,
+        "train_loss": 0.20545476570464016,
+        "val_accuracy": 1.0,
+        "seconds": 0.49752225399970484
+      },
+      {
+        "epoch": 9,
+        "train_loss": 0.16232006199527205,
+        "val_accuracy": 1.0,
+        "seconds": 0.536448584000027
+      }
+    ],
+    "metrics": {
+      "val_accuracy": 1.0,
+      "test_accuracy": 1.0,
+      "test_auto_wrong": 0.0,
+      "baseline_test_accuracy": 1.0,
+      "finetune_best_val_accuracy": 1.0,
+      "finetune_seconds": 15.28316663700025,
+      "finetune_best_epoch": 6.0
+    }
+  },
+  "models": [
+    {
+      "id": "v1",
+      "level": 1,
+      "active": false,
+      "fusion_weight": 1.0,
+      "metrics": {
+        "val_accuracy": 1.0,
+        "test_accuracy": 1.0,
+        "test_auto_wrong": 0.0,
+        "baseline_test_accuracy": 1.0
+      },
+      "backbone_version": "mobilenet_v3_large/IMAGENET1K_V2/s224"
+    },
+    {
+      "id": "v2",
+      "level": 2,
+      "active": false,
+      "fusion_weight": 1.0,
+      "metrics": {
+        "val_accuracy": 1.0,
+        "test_accuracy": 1.0,
+        "test_auto_wrong": 0.0,
+        "baseline_test_accuracy": 1.0,
+        "finetune_best_val_accuracy": 1.0,
+        "finetune_seconds": 15.28316663700025,
+        "finetune_best_epoch": 6.0
+      },
+      "backbone_version": "mobilenet_v3_large/ft-v2/s224"
+    }
+  ]
+}

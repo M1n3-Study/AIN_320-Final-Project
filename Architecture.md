@@ -57,7 +57,7 @@ flowchart LR
 |---|---|---|---|
 | **0. Feature extraction** | Nothing | Embed library once: minutes | Day one |
 | **1. New head** (backbone frozen) | Classification head only, on **cached embeddings** | **Seconds to a few minutes** | ~50+ images per category |
-| **2. Fine-tuning** (top layers unfrozen) | Head + last backbone blocks, small learning rate | Tens of minutes to ~1 hour | Only if Level 1 is not accurate enough |
+| **2. Fine-tuning** (top layers unfrozen) | Head + last backbone blocks, small learning rate | Tens of minutes to ~1 hour on CPU; **~5–20 minutes on the local RTX 4050** | After Level 1; promoted only if it beats Level 1 |
 
 The system **works at Level 0** from the start and **improves to Level 1 and 2** as the library grows.
 
@@ -71,7 +71,8 @@ The money cost of local training is negligible: free software, free pretrained w
 4. **Few epochs + early stopping:** transfer learning usually converges within 5–10 epochs.
 5. **Partial unfreezing:** for Level 2, unfreeze only the last one or two blocks.
 6. **Curated data:** a few hundred varied images per category beat thousands of near-duplicates.
-7. **Offload Level 2 if needed:** fine-tune on a free GPU (Colab / Kaggle), then bring the model file back. Sorting and Level 0/1 stay local.
+7. **Local GPU first:** all levels, including Level 2, run on the laptop's RTX 4050 (section 3.7). Colab / Kaggle is only a fallback if the local GPU is unavailable; the model file is then brought back. Sorting always stays local.
+8. **Mixed precision** on the GPU roughly halves memory use and speeds up training.
 
 Training **from scratch is out of scope**.
 
@@ -254,6 +255,18 @@ flowchart LR
 - **Class imbalance** is handled with balanced sampling or class weights.
 - **Level 1 does not change the backbone**, so the index stays valid. **Level 2 changes the backbone**, so the index must be rebuilt.
 
+**Training settings** (`training:` in `config.yaml`):
+
+| Setting | Default | Notes |
+|---|---|---|
+| `batch_size` | 64 | Fits 6 GB VRAM with mixed precision at 224×224. Halve it on a CUDA out-of-memory error |
+| `epochs` | 10 | Maximum passes over the data |
+| `early_stopping_patience` | 3 | Stop when validation accuracy has not improved for this many epochs |
+| `mixed_precision` | true | Automatic mixed precision on CUDA. Ignored on CPU |
+| `unfreeze_blocks` | 2 | Level 2: number of top backbone blocks to unfreeze |
+| `lr_head` / `lr_backbone` | 1e-3 / 1e-4 | The unfrozen backbone uses a smaller learning rate than the head |
+| `num_workers` | 4 | Data-loading worker processes. Use 0 on Windows if workers cause errors |
+
 ### 3.6 Configuration and storage
 
 | Store | Contents | Location |
@@ -263,6 +276,17 @@ flowchart LR
 | **Activity Log** | Decisions, moves, corrections, undo history | SQLite database |
 | **Model Registry** | Model versions, date, dataset size, test results | `models/` |
 | **Image Library** | Category folders: the user-visible result | User-chosen folder |
+
+### 3.7 Runtime environment
+
+| Item | Choice |
+|---|---|
+| Machine | Development laptop with an **NVIDIA GeForce RTX 4050 Laptop GPU (6 GB VRAM)** |
+| Where things run | The app (index, scan, watch, review) **and all training levels (0, 1, 2)** run locally |
+| Device selection | `model.device: auto` picks CUDA → MPS → CPU. Everything still works on CPU, only slower |
+| PyTorch build | CUDA build of PyTorch, installed before the project. Needs a recent NVIDIA driver; no separate CUDA Toolkit |
+| Fallback | Colab / Kaggle only if the local GPU is unavailable. The trained model file is copied back into `models/` |
+| Tests | Never require a GPU. They use fake embedders and run on CPU |
 
 ---
 
@@ -526,7 +550,8 @@ Planned notebooks:
 | New model worse | Evaluate before promotion. Keep old versions |
 | Mixing embeddings of different versions | Index stores model version. Rebuild on backbone change |
 | Damaging real user folders during development | Develop only against `data/sample_sources/` |
-| Training too slow locally | Cached-embedding Level 1. Level 2 optional or on a free GPU |
+| GPU out of memory (6 GB VRAM) | Mixed precision, smaller batch size, fewer unfrozen blocks |
+| Training too slow locally | Cached-embedding Level 1. Level 2 on the local GPU with mixed precision. Colab / Kaggle as fallback |
 
 ---
 

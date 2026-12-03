@@ -8,6 +8,9 @@ version = "0.1.0"
 description = "Smart Image Organizer: sort images into category folders by similarity and transfer learning"
 readme = "README.md"
 requires-python = ">=3.10"
+# WARNING: install the CUDA build of PyTorch FIRST, otherwise pip installs the CPU-only build:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+#   python -c "import torch; print(torch.cuda.is_available())"   # must print True
 dependencies = [
     "torch",
     "torchvision",

@@ -12,13 +12,15 @@ Read before making changes:
 
 ## Current status
 
-Design complete. **Implementation not started.** Every module in `src/imgsort/` is a placeholder with a docstring describing its responsibility. Work phase by phase (`Architecture.md` section 12). **Start with Phase 1**: `init`, `index`, `scan --dry-run`, `status`, at Level 0 with one source. Do not jump ahead to training or clustering.
+**All five phases are implemented** (`Architecture.md` section 12): `init`, `index`, `scan`, `status`, `sources`, `watch`, `undo`, `review`, `cluster`, `category`, `train --level 1/2`, `evaluate`. Experiment results and figures are in `reports/experiment/` (library built by `tools/prepare_experiment.py`, config `config/experiment.yaml`). Remaining work is polish, bug fixes and the final report. Keep all tests green.
 
 ## Setup
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126   # CUDA build FIRST
+python -c "import torch; print(torch.cuda.is_available())"   # must print True before continuing
 pip install -e ".[dev]"
 cp config/config.example.yaml config/config.yaml
 nbstripout --install               # strip notebook outputs on commit (needs a git repo)
@@ -61,7 +63,9 @@ imgsort --help                                # CLI entry point: imgsort.cli:app
 - **Unknown categories** (section 5): detect with low similarity, small margin, uncertain classifier. Handle with `_Unsorted/`, `review` (can create a new category), and `cluster` (groups unsorted images and proposes categories). New categories use similarity only until the next training.
 - **Training** (section 1.3–1.4, 3.5):
   - Level 1 trains a head on **cached embeddings**, which is cheap (seconds).
-  - Level 2 fine-tunes the top backbone blocks. It is optional and may run on Colab / Kaggle.
+  - Level 2 fine-tunes the top backbone blocks.
+  - **All levels run locally** on the laptop's RTX 4050 (6 GB VRAM), with mixed precision and the `training:` settings in config (`Architecture.md` section 3.7). Colab / Kaggle is only a fallback.
+  - **Tests must run without a GPU** (CPU, fake embedders). Never make a test depend on CUDA.
   - Promote a new model only if it beats the current one on the test set.
 - **Sort pipeline** (section 4.1), which spans most packages: `sources/scanner` or `sources/watcher` → `ingestion/filters` (hidden, temp extensions, `min_image_size_px`) → `ingestion/dedup` → `model/preprocess` + `model/embedder` → `decision/scoring` against `index/store` → `decision/engine` (fusion + thresholds) → `actions/mover` + `actions/activity_log`. After a confident sort or a user confirmation, the new embedding is **added to the index**, so categories gain examples without retraining.
 - **Index invariants:** every entry stores embedding, category, path and **model version**. Indexing is incremental (only new or changed images). Level 1 leaves the backbone unchanged, so the index stays valid. Level 2 or a backbone switch forces a full rebuild.
