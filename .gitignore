@@ -39,3 +39,6 @@ Thumbs.db
 
 # Claude Code local settings
 .claude/settings.local.json
+
+# Presentation notes (kept locally, not submitted)
+SLIDE.md

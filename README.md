@@ -1,244 +1,272 @@
-# Smart Image Organizer
+# Smart Image Organizer (`imgsort`)
 
-> A terminal application that automatically sorts new images into category folders, based on **image similarity** and **transfer learning**. It runs fully offline on a laptop.
->
-> **Status:** design complete, implementation not started.
-> Full system design: **[Architecture.md](Architecture.md)** · Guidance for Claude Code: **[CLAUDE.md](CLAUDE.md)**
+A terminal application that **automatically sorts new images into category folders**, using **image similarity** (pretrained CNN embeddings + cosine similarity) and **transfer learning** (Level 0 → 1 → 2). It runs **fully offline on a laptop**: no image ever leaves the computer.
+
+University final project · Python 3.10+ · PyTorch + torchvision · 251 automated tests
+
+**Documents:** [TUTORIAL.md](TUTORIAL.md) (step-by-step user guide) · [Architecture.md](Architecture.md) (full system design) · [Results](#5-results)
 
 ---
 
-## 1. Goal
+## 1. What it does
 
-- The user keeps a **library**: one folder per category (`Cats/`, `Cars/`, `Food/`, …). The folder name is the label.
-- New images appear in **several places** on the computer: Downloads, Desktop, Screenshots, messaging-app folders, cloud-sync folders, USB drives, …
-- For each new image, the system **rates its similarity** to the images in every category folder.
-- The image is **moved (or copied) into the folder with the best score**.
-- If nothing is similar enough, the image goes to **`_Unsorted/`**. There the user can assign it, or **create a new category**.
+- The user keeps a **library**: one folder per category (`Cats/`, `Dogs/`, `Food/`, …). The folder name is the label.
+- New images arrive in **several source folders**: Downloads, Desktop, Screenshots, a USB drive, …
+- For each new image, `imgsort` computes an embedding and **compares it with every category** in the library.
+- If it is confident, the image is **moved (or copied) into the best category**. Otherwise it goes to **`_Unsorted/`**, where the user can assign it, **create a new category**, or let the app **cluster** similar images and propose new categories.
 
 ```
 New image (Downloads, Desktop, Screenshots, ...)
         │
         ▼
-Pretrained CNN (transfer learning) → embedding (feature vector)
+Filters (hidden, temporary, tiny files) → duplicate check (SHA-256 + perceptual hash)
         │
         ▼
-Cosine similarity against every library image (+ trained classifier, once available)
+Pretrained CNN → embedding (feature vector)
         │
         ▼
-Cats = 0.91   Cars = 0.42   Food = 0.38
+Cosine similarity per category (+ trained classifier, once trained)
         │
-        ├── confident  → move to Cats/
-        └── uncertain  → _Unsorted/ → review in terminal → existing or NEW category
+        ▼
+Cats 0.79 │ Foods 0.09 │ Dogs 0.07
+        │
+        ├── confident             → move to Cats/
+        └── low score / too close → _Unsorted/ → review or cluster → existing or NEW category
+```
+
+**Safety:** files are never deleted or overwritten (name clashes become `photo (1).jpg`). Every move or copy is recorded in an activity log and can be undone. The first scan is always a dry run.
+
+---
+
+## 2. Quick start
+
+**Install** (Linux / macOS; on Windows just run `setup.bat`):
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126   # NVIDIA GPU
+# CPU only:  pip install torch torchvision
+pip install -e ".[dev]"
+cp config/config.example.yaml config/config.yaml
+pytest                      # 251 tests, run on CPU, no model download needed
+```
+
+**Use:**
+
+```bash
+imgsort init                # create _Unsorted/ in the library, check settings
+# put 5-20 example images in each category folder of the library (data/library/ by default)
+imgsort sort                # index the library, then sort the sources (1st run: preview only)
+imgsort sort                # sort for real
+imgsort undo 5              # reverse the last 5 actions
+```
+
+The first run downloads the pretrained weights once (about 20 MB). After that everything runs offline. See **[TUTORIAL.md](TUTORIAL.md)** for the full walkthrough.
+
+Example output:
+
+```
+$ imgsort sort --dry-run
+[image] captivating-close-up-a-curious-cat-s-mesme….webp   (Downloads)
+        Cats 0.794 │ Foods 0.088 │ Dogs 0.073
+        → would move to Cats/
+[image] majestic-siberian-husky_964616-44384.webp   (Downloads)
+        Dogs 0.191 │ Cats 0.110 │ Foods 0.031
+        → no confident match → _Unsorted/
+
+          Summary (dry run)
+ Result                     ┃ Images
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━
+ Would auto-sort            │      5
+ Uncertain → _Unsorted      │      2
+ Unknown → _Unsorted        │      5
 ```
 
 ---
 
-## 2. Key decisions
-
-| Topic | Decision | Why |
-|---|---|---|
-| Application type | **Terminal (command-line) application** | Fast to build and test. Clear output for the report. Can run in the background with `watch` |
-| Language / framework | **Python 3.10+, PyTorch + torchvision** | Standard for transfer learning. Pretrained models available |
-| Core approach | **Similarity first** (pretrained embeddings + cosine similarity) | Works immediately with few examples. New categories need no retraining |
-| Transfer learning | **Level 0 → 1 → 2** (see below) | Starts working with no training, then improves |
-| Training location | **Local laptop GPU (RTX 4050) for all levels.** Colab / Kaggle only as a fallback | Level 0/1 are cheap on any laptop. Level 2 takes minutes on the local GPU |
-| Unknown images | **Threshold + margin → `_Unsorted/` → interactive review → new category**, plus clustering of unsorted images | A classifier alone always guesses one of the known labels |
-| Code organisation | **`.py` package for the app, `.ipynb` notebooks for experiments only** | Notebooks are good for exploring, but poor for apps, tests and Git |
-| Privacy | **Fully offline** | No image leaves the computer |
-| Safety | **Never delete or overwrite.** Every action logged and undoable. Dry-run available | Users must trust a tool that moves their files |
-
-### Transfer-learning levels
-
-| Level | What is trained | Cost on a CPU laptop |
-|---|---|---|
-| **0** Pretrained only | Nothing. Embeddings + similarity | Embedding the library once: minutes |
-| **1** New head | A small classifier trained on **cached embeddings** | **Seconds to a few minutes** |
-| **2** Fine-tuning | Head + top backbone layers on images | About **5–20 minutes** on the local RTX 4050 (tens of minutes to an hour on CPU only) |
-
-Training **from scratch** is out of scope. It is far too costly for a laptop and unnecessary.
-
----
-
-## 3. Planned terminal commands
+## 3. Commands
 
 | Command | Purpose |
 |---|---|
-| `imgsort init` | Choose library folder, create settings file |
-| `imgsort sources add / remove / list` | Manage source folders (move or copy, with or without sub-folders) |
-| `imgsort index` | Compute and cache embeddings of all library images |
-| `imgsort sort [FOLDER]` | One step: update the index with new library images, then scan (`index` + `scan`) |
-| `imgsort scan [FOLDER]` | Sort images now in the sources, or in one given folder (e.g. a USB drive) |
+| `imgsort init` | Choose the library folder, create the settings file and `_Unsorted/` |
+| `imgsort sort [FOLDER]` | **One step:** update the index, then sort (`index` + `scan`) |
+| `imgsort index` | Compute and cache embeddings of library images (only new or changed ones) |
+| `imgsort scan [FOLDER]` | Sort images in the sources, or in one given folder (copies by default) |
 | `imgsort watch` | Run continuously and sort new images as they arrive |
-| `--dry-run` | Option for `scan` / `watch`: show decisions and scores, move nothing |
-| `imgsort review` | Go through `_Unsorted/`: choose a category, create a new one, skip |
-| `imgsort cluster` | Group similar unsorted images and propose new categories |
-| `imgsort undo [N]` | Reverse the last N actions |
-| `imgsort train [--level 1\|2]` | Train the classification head (1) or fine-tune (2) |
-| `imgsort evaluate` | Accuracy, confusion matrix and unknown-detection rate on the test set |
-| `imgsort status` | Categories, image counts, model version, sources, pending retraining |
+| `imgsort sources add / remove / list / enable / disable` | Manage source folders (move or copy, recursive or not) |
+| `imgsort review` | Go through `_Unsorted/`: choose a category, create a new one, or skip |
+| `imgsort cluster` | Group similar unsorted images and propose them as new categories |
+| `imgsort category rename / merge` | Tidy categories |
+| `imgsort undo [N]` | Reverse the last N moves/copies |
+| `imgsort train [--level 1\|2]` | Train a classifier head (1) or fine-tune the backbone (2); promoted only if better |
+| `imgsort evaluate` | Accuracy, confusion matrix and unknown detection on the test set |
+| `imgsort compare` | Compare pretrained backbones: accuracy, unknown separation, speed |
+| `imgsort report` | Write evaluation figures and metrics for the report |
+| `imgsort models list / use` | List trained models or choose the active one |
+| `imgsort status` | Categories, image counts, model version, index state, sources |
 
-Example of the planned output:
-
-```
-$ imgsort scan --dry-run
-[image] IMG_2045.jpg   (Desktop)
-        Cats 0.912 │ Food 0.455 │ Cars 0.401
-        → would move to Cats/
-[image] IMG_3021.jpg   (Downloads)
-        Food 0.482 │ Cats 0.410 │ Cars 0.330
-        → no confident match → _Unsorted/
-```
+`scan`, `sort` and `watch` accept `--dry-run` (show decisions, move nothing). Add `-v` for full details, `-c FILE` for another config file.
 
 ---
 
-## 4. Project structure
+## 4. Method
 
-```
-smart-image-organizer/
-├── README.md                 ← this file
-├── Architecture.md           ← full system design
-├── CLAUDE.md                 ← instructions for Claude Code
-├── pyproject.toml            ← package metadata, dependencies, `imgsort` command
-├── requirements.txt          ← same dependencies, for pip users
-├── .gitignore
-├── config/
-│   └── config.example.yaml   ← example settings (sources, thresholds, model)
-├── src/imgsort/              ← the application (all real logic lives here)
-│   ├── cli.py                ← terminal commands
-│   ├── config.py             ← load / validate settings
-│   ├── sources/              ← source registry, folder watcher, scanner
-│   ├── ingestion/            ← filters, duplicate detection, job queue
-│   ├── model/                ← preprocessing, backbone, embedder, classifier head
-│   ├── index/                ← embedding index (cache, versioned by model)
-│   ├── decision/             ← scoring, fusion, thresholds, unknown detection, clustering
-│   ├── actions/              ← move/copy, activity log, undo
-│   ├── review/               ← interactive terminal review
-│   └── training/             ← dataset builder, trainer, evaluator, model registry
-├── tests/                    ← automated tests (pytest)
-├── notebooks/                ← experiments, training analysis, report figures
-│   ├── 01_explore_dataset.ipynb
-│   ├── 02_compare_backbones.ipynb
-│   ├── 03_threshold_tuning.ipynb
-│   ├── 04_train_head.ipynb
-│   ├── 05_finetune.ipynb
-│   └── 06_evaluation.ipynb
-├── data/                     ← NOT committed to Git
-│   ├── library/              ← category folders (the labelled data)
-│   ├── test_set/             ← held-out images with known labels
-│   └── sample_sources/       ← fake "Downloads", "Desktop" for safe development
-├── models/                   ← saved model versions (NOT committed)
-└── reports/
-    └── figures/              ← charts for the final report
-```
+### Transfer learning in three levels
 
-Notebooks **import from `src/imgsort`**. They never contain logic the app depends on.
+| Level | What is trained | Cost |
+|---|---|---|
+| **0** Pretrained only | Nothing: ImageNet backbone embeddings + cosine similarity | Embedding the library once |
+| **1** New head | Logistic-regression head on **cached embeddings** | Seconds |
+| **2** Fine-tuning | Head + top backbone blocks, on images (mixed precision on GPU) | About 15 s for the experiment on an RTX 4050; minutes on CPU |
+
+Training from scratch is out of scope: too costly for a laptop and unnecessary.
+
+### Decision
+
+1. **Category score** from the image's similarity to the category: best match, top-k mean, or **centroid** (configurable).
+2. Once a model is trained, the score is **fused** with the classifier probability: `w × similarity + (1 − w) × probability`.
+3. **Thresholds + margin** decide:
+   - **auto-sort**: score ≥ high threshold and clear lead over the 2nd category,
+   - **uncertain**: between the thresholds, or the top two categories are too close → `_Unsorted/`,
+   - **unknown**: score < low threshold → `_Unsorted/`.
+4. Categories with too few images are never used for auto-sorting.
+5. After each confident sort or user confirmation, the new embedding is **added to the index**, so categories learn from new examples without retraining.
+
+### Key design decisions
+
+| Topic | Decision | Why |
+|---|---|---|
+| Core approach | **Similarity first** | Works immediately with few examples. New categories need no retraining |
+| Unknown images | **Threshold + margin → `_Unsorted/` → review / cluster** | A classifier alone always guesses one of the known labels |
+| Index | Every entry stores embedding, category, path and **model version** | Embeddings from different models are never compared |
+| Model promotion | A new model becomes active **only if it beats the current one** on the test set | Training can never make sorting worse |
+| Preprocessing | One shared module for library, new and training images | Identical inputs everywhere |
+| Code organisation | `.py` package for the app; notebooks only call it | Notebooks are poor for apps, tests and Git |
+| Engine vs. terminal | The engine returns data; only `cli.py` prints | Engine is fully testable |
+
+Full details: **[Architecture.md](Architecture.md)**.
 
 ---
 
-## 5. Requirements
+## 5. Results
 
-**Hardware:** any modern 4-core CPU, 8 GB RAM (16 GB recommended). Development machine: laptop with an **NVIDIA GeForce RTX 4050 Laptop GPU (6 GB VRAM)**, used for embedding and all training levels. The app still runs on CPU only (slower).
+**Experiment data** (reproducible, fixed seed, built by `tools/prepare_experiment.py`):
 
-**Storage:** the Python environment with CUDA PyTorch takes about **6–7 GB**. Keep **12–15 GB free during installation** (pip downloads and caches). Add space for the image library, test set and saved models.
-
-**Software:** Python 3.10+, Git, a virtual environment (venv/conda), VS Code or PyCharm, a terminal. A **recent NVIDIA driver** is required for the GPU. A separate **CUDA Toolkit is not needed**: the CUDA build of PyTorch ships its own CUDA runtime.
-
-**Main libraries:**
-
-| Purpose | Library |
+| Set | Content |
 |---|---|
-| Deep learning, pretrained models | `torch`, `torchvision` |
-| Images | `Pillow` (+ `pillow-heif` for HEIC) |
-| Vectors | `numpy` |
-| Folder watching | `watchdog` |
-| Terminal commands / output | `typer`, `rich` |
-| Settings file | `PyYAML` |
-| Activity log | `sqlite3` (built in) |
-| Duplicates | `imagehash` |
-| Level-1 head, clustering, metrics | `scikit-learn` |
-| Report charts | `matplotlib` |
-| Tests | `pytest` |
-| Optional | `open_clip_torch` (CLIP), `faiss-cpu` (large libraries), `pyinstaller` (executable) |
+| Library | 3 categories × 60 images: **Cats**, **Dogs** (Oxford-IIIT Pet), **Foods** (Food-101) |
+| Test set | 30 new images per category (never in the library) |
+| Unknown images | 60 images of other objects (Caltech-101), which must go to `_Unsorted/` |
 
-**Data:** 3–10 clearly different categories. About 20+ images each for similarity sorting, 100+ each for training. A **separate test set** that includes some images from categories *not* in the library (to test unknown detection).
+**Level 0 (pretrained MobileNetV3-Large, no training), external test set:**
 
-**Team knowledge:** Python and `pathlib`; PyTorch basics; transfer learning (backbone, head, freezing, fine-tuning); embeddings and cosine similarity; train/val/test split, accuracy, confusion matrix; command-line tool structure.
+| Metric | Result |
+|---|---|
+| Top-1 accuracy (best category correct) | **100 %** (90 / 90) |
+| Auto-sorted correctly | **84** |
+| Auto-sorted **wrongly** | **0** |
+| Sent to `_Unsorted/` for review (correct category but not confident) | 6 |
+| Unknown images correctly sent to `_Unsorted/` | **100 %** (60 / 60) |
+| Unknown-detection AUC | **1.00** |
 
----
+**Backbone comparison** (threshold-free):
 
-## 6. Setup
+| Backbone | Leave-one-out acc. | Test acc. | Unknown AUC |
+|---|---|---|---|
+| **MobileNetV3-Large** (default) | 0.99 | **1.00** | **1.00** |
+| EfficientNet-B0 | 0.98 | 0.99 | 0.92 |
+| ResNet-50 | **1.00** | 0.99 | **1.00** |
 
-Run the steps in this order. Installing the CUDA build of PyTorch **before** the project makes sure pip does not pull the CPU-only build.
+All three embed about 130–160 images per second on the RTX 4050. MobileNetV3-Large was kept as the default: it is the smallest model and gives the best unknown separation.
+
+![Backbone comparison](reports/experiment/backbones.png)
+
+The score distribution shows why unknown detection works: images from known categories score clearly higher than unknown images, and the thresholds sit in the gap between them.
+
+![Score distributions](reports/experiment/score_distributions.png)
+
+**Level 1 and Level 2:** both trained successfully (Level 2 fine-tuning took about 15 seconds on the GPU) and reached 100 % test accuracy. They did **not** beat Level 0, which was already at 100 %, so by design neither was promoted. On this clearly separated 3-category experiment, pretrained similarity alone is enough. Training levels matter more for many or visually similar categories.
+
+More figures: [confusion matrix](reports/experiment/confusion_test_set.png) · [Level 2 training curve](reports/experiment/level2_training.png) · per-backbone score plots in [`reports/experiment/`](reports/experiment/). Raw numbers: [`metrics.json`](reports/experiment/metrics.json), [`compare.json`](reports/experiment/compare.json).
+
+**Reproduce:**
 
 ```bash
-# 1. Check the NVIDIA driver (must list the RTX 4050)
-nvidia-smi
-
-# 2. Virtual environment
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-python -m pip install --upgrade pip
-
-# 3. CUDA build of PyTorch FIRST (check pytorch.org "Get Started" for the current command)
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
-
-# 4. Confirm the GPU is visible: must print True and the GPU name
-python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-
-# 5. The project and dev tools (keeps the CUDA torch already installed)
-pip install -e ".[dev]"
-
-# 6. Settings and notebook hygiene
-cp config/config.example.yaml config/config.yaml
-nbstripout --install
-
-# 7. Tests (run on CPU; no GPU needed)
-pytest
+python tools/prepare_experiment.py          # downloads the public datasets (about 1.8 GB) into data/datasets/
+imgsort -c config/experiment.yaml index
+imgsort -c config/experiment.yaml evaluate
+imgsort -c config/experiment.yaml compare
+imgsort -c config/experiment.yaml train --level 2
 ```
 
-**GPU training tips (6 GB VRAM):**
-- Keep **mixed precision** on (`training.mixed_precision: true`). It roughly halves memory use and speeds up training.
-- Start with `training.batch_size: 64`. If you get a CUDA out-of-memory error, halve it (32, then 16).
-- Plug the laptop into power. On battery the GPU is throttled.
-- Close other GPU-heavy programs (games, video editors, other notebooks) while training.
-- If data loading is the bottleneck (GPU usage low), raise `training.num_workers`. On Windows, use `0` if workers cause errors.
+The datasets and trained models are **not in this repository** (too large; the tool downloads them).
 
 ---
 
-## 7. Development roadmap
+## 6. Project structure
+
+```
+├── README.md                 ← this file
+├── TUTORIAL.md               ← user guide
+├── Architecture.md           ← full system design
+├── pyproject.toml            ← package metadata, dependencies, `imgsort` command
+├── requirements.txt
+├── setup.bat                 ← one-click Windows setup
+├── config/
+│   ├── config.example.yaml   ← all settings: library, sources, model, thresholds, training
+│   └── experiment.yaml       ← settings for the experiment above
+├── src/imgsort/              ← the application
+│   ├── cli.py                ← terminal commands (parsing and output only)
+│   ├── config.py             ← load / validate settings
+│   ├── pipeline.py           ← the sort pipeline (scan → decide → act)
+│   ├── sources/              ← source registry, folder scanner, watcher
+│   ├── ingestion/            ← filters, duplicate detection
+│   ├── model/                ← preprocessing, backbones, embedder, classifier head
+│   ├── index/                ← embedding index (SQLite, versioned by model)
+│   ├── decision/             ← scoring, fusion, thresholds, clustering
+│   ├── actions/              ← safe move/copy, activity log, undo
+│   ├── review/               ← interactive terminal review
+│   └── training/             ← dataset builder, Level 1/2 training, evaluation, model registry
+├── tests/                    ← 251 pytest tests (CPU only, fake embedders, tiny generated images)
+├── notebooks/                ← 01–06: dataset, backbones, thresholds, head, fine-tuning, evaluation
+├── tools/
+│   └── prepare_experiment.py ← builds the experiment library and test set
+├── reports/experiment/       ← result figures and metrics
+├── data/                     ← library, sample sources, datasets (not committed)
+└── models/                   ← trained models (not committed)
+```
+
+The notebooks import from `src/imgsort`. They never contain logic the app depends on.
+
+---
+
+## 7. Requirements
+
+- **Python 3.10+** on Windows, macOS or Linux.
+- Any modern CPU and 8 GB RAM. An **NVIDIA GPU** speeds up embedding and Level 2 training but is optional; the app and all tests run on CPU.
+- About 6–7 GB disk for the environment with CUDA PyTorch (about 1 GB CPU-only), plus your images.
+- No separate CUDA Toolkit is needed: the CUDA build of PyTorch ships its own runtime.
+
+**Main libraries:** `torch`, `torchvision` (models), `Pillow` (images), `numpy`, `scikit-learn` (Level 1 head, clustering, metrics), `imagehash` (near-duplicates), `watchdog` (folder watching), `typer` + `rich` (terminal), `PyYAML` (settings), `sqlite3` (index and activity log), `matplotlib` (figures), `pytest`. Optional: `open_clip_torch` (CLIP backbone), `pillow-heif` (HEIC photos).
+
+**GPU tips (6 GB VRAM):** keep `training.mixed_precision: true`; start with `training.batch_size: 64` and halve it on a CUDA out-of-memory error; plug the laptop in.
+
+---
+
+## 8. Development
+
+The project was built in five phases, each with its own tests:
 
 | Phase | Scope | Level |
 |---|---|---|
-| 1. Prototype | `init`, `index`, `scan --dry-run` on one source; nearest-neighbour + threshold | 0 |
-| 2. Multi-source | Source registry, `watch`, filters, duplicates, move/copy, activity log, `undo` | 0 |
-| 3. Unknowns & review | Margin check, `_Unsorted/`, `review`, new categories, `cluster` | 0 |
-| 4. Training | Cached-embedding head training, hybrid decisions, model registry, `train --level 1`, `evaluate` | 1 |
-| 5. Fine-tuning & report | `train --level 2`, compare backbones, full evaluation, figures | 2 |
+| 1. Prototype | Config, embedder, index, scoring, `init`, `index`, `scan --dry-run`, `status` | 0 |
+| 2. Multi-source & safety | Source registry, `watch`, filters, duplicates, move/copy, activity log, `undo` | 0 |
+| 3. Unknowns & review | `_Unsorted/`, `review`, new categories, `cluster`, category rename/merge | 0 |
+| 4. Training | Cached-embedding head, score fusion, model registry, `train --level 1`, `evaluate` | 1 |
+| 5. Fine-tuning & report | `train --level 2`, backbone comparison, full evaluation, figures | 2 |
 
----
-
-## 8. Evaluation plan
-
-- **Accuracy:** % of test images sorted into the correct folder
-- **Confusion matrix:** which categories are mixed up
-- **Unknown detection:** % of images from unseen categories correctly sent to `_Unsorted/`
-- **Threshold trade-off:** correct sorts vs. wrongly sorted vs. sent to `_Unsorted/`
-- **Scoring method:** best match vs. top-k vs. centroid
-- **Level 0 vs. 1 vs. 2:** accuracy against training time
-- **Examples per category:** 5 / 10 / 20 / 50 / …
-- **Speed:** time per image on CPU (and GPU if available)
-
----
-
-## 9. Decisions made
-
-1. **Dataset:** Oxford-IIIT Pet (Cats, Dogs) and part of Food-101 (Foods) for the library and test set, plus Caltech-101 objects as unknown images. Built reproducibly (fixed seed) by `python tools/prepare_experiment.py` (`config/experiment.yaml`). The datasets are not in the repository (too large; downloaded by the tool). Results in `reports/experiment/`.
-2. **Backbones:** MobileNetV3-Large (default), EfficientNet-B0 and ResNet-50 compared. CLIP ViT-B/32 is supported as an option (`model.backbone: clip_vit_b32`).
-3. **Sources:** each source chooses `move` or `copy` in config. Use `copy` for folders where an app expects the file to stay (e.g. Telegram downloads).
-4. **OS:** cross-platform (Linux, Windows with `setup.bat`, macOS).
-
----
-
-## 10. Working with Claude Code
-
-This repository is prepared for development with Claude Code on a local machine. Claude Code reads **[CLAUDE.md](CLAUDE.md)** automatically. It summarises the design, the rules (e.g. never touch real user folders during development), and the order of the phases. All five phases are implemented.
+```bash
+pytest                                   # all tests
+pytest tests/test_scoring.py -v          # one file
+```
