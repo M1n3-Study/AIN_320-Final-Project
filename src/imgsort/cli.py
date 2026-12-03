@@ -28,6 +28,7 @@ from imgsort.model.backbone import BackboneError
 from imgsort.model.embedder import Embedder, TorchEmbedder
 from imgsort.actions.activity_log import ActivityLog, default_log_path, new_batch_id
 from imgsort.actions.mover import FileOpResult
+from imgsort.actions.undo import UndoStatus, plan_undo, undo_last
 from imgsort.pipeline import ScanError, ScanItem, apply_scan, run_scan, scan_targets
 from imgsort.status import collect_status
 
@@ -497,3 +498,56 @@ def status(ctx: typer.Context) -> None:
         console.print(table)
     else:
         console.print("[yellow]No sources configured.[/yellow]")
+
+
+_UNDO_TEXT = {
+    UndoStatus.RESTORED: "[green]restored[/green]",
+    UndoStatus.REMOVED_COPY: "[green]copy removed[/green]",
+    UndoStatus.MISSING: "[yellow]file missing, nothing restored[/yellow]",
+    UndoStatus.KEPT_CHANGED_COPY: "[yellow]copy was changed, kept[/yellow]",
+    UndoStatus.FAILED: "[red]failed[/red]",
+}
+
+
+@app.command()
+def undo(
+    ctx: typer.Context,
+    n: int = typer.Argument(1, min=1, help="Number of most recent actions to reverse."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Only show what would be undone."),
+) -> None:
+    """Reverse the last N moves/copies (files go back where they came from)."""
+    state: AppState = ctx.obj
+    cfg = state.load()
+    _require_library(cfg)
+    log_path = default_log_path(cfg.library)
+    if not log_path.is_file():
+        console.print("Nothing to undo.")
+        return
+    with ActivityLog(log_path) as log, IndexStore(default_index_path(cfg.library)) as store:
+        if dry_run:
+            actions = plan_undo(log, n)
+            if not actions:
+                console.print("Nothing to undo.")
+                return
+            console.print("[bold cyan]DRY RUN[/bold cyan]: would undo")
+            for a in actions:
+                console.print(f"  {a.kind.value}: {a.dest_path} → {a.source_path.parent}/")
+            return
+        report = undo_last(cfg, log, store, n)
+
+    if not report.items:
+        console.print("Nothing to undo.")
+        return
+    for item in report.items:
+        a = item.action
+        name = short_name(a.source_path.name)
+        line = f"{_UNDO_TEXT[item.status]} {name}"
+        if item.restored_to is not None:
+            line += f" → {item.restored_to}"
+        elif item.note and item.status != UndoStatus.REMOVED_COPY:
+            line += f"  [dim]({item.note})[/dim]"
+        console.print(line)
+    done = report.count(UndoStatus.RESTORED) + report.count(UndoStatus.REMOVED_COPY)
+    console.print(f"\nUndid {done} of {len(report.items)} actions.")
+    if report.count(UndoStatus.FAILED):
+        raise typer.Exit(code=1)

@@ -152,6 +152,23 @@ def test_scan_folder_copies_by_default(tmp_path, monkeypatch) -> None:
     assert not (tmp_path / "lib" / "Reds" / "pic (1).png").exists()
 
 
+def test_scan_then_undo_restores_everything(tmp_path, monkeypatch) -> None:
+    cfg, red, grey = _scan_setup(tmp_path, monkeypatch)
+    assert runner.invoke(app, ["--config", str(cfg), "scan", "--apply"]).exit_code == 0
+    assert not red.exists()
+
+    preview = runner.invoke(app, ["--config", str(cfg), "undo", "2", "--dry-run"])
+    assert "would undo" in preview.output and not red.exists()
+
+    result = runner.invoke(app, ["--config", str(cfg), "undo", "2"])
+    assert result.exit_code == 0, result.output
+    assert "Undid 2 of 2" in result.output
+    assert red.exists() and grey.exists()
+    assert not (tmp_path / "lib" / "Reds" / "new.png").exists()
+
+    assert "Nothing to undo" in runner.invoke(app, ["--config", str(cfg), "undo"]).output
+
+
 def test_move_flag_requires_folder(tmp_path, monkeypatch) -> None:
     cfg, _, _ = _scan_setup(tmp_path, monkeypatch)
     result = runner.invoke(app, ["--config", str(cfg), "scan", "--move"])
