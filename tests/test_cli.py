@@ -381,3 +381,30 @@ def test_train_level2_needs_enough_data(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(cli, "current_model_version", lambda c: FakeEmbedder.model_version)
     r = runner.invoke(app, ["--config", str(cfg), "train", "--level", "2"])
     assert r.exit_code == 2 and "Cannot train" in r.output
+
+
+def test_compare_and_report_commands(tmp_path, monkeypatch) -> None:
+    import pytest as _pytest
+
+    _pytest.importorskip("matplotlib")
+    from imgsort import cli
+    from tests.fakes import FakeEmbedder
+
+    cfg = _train_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, "make_named_embedder", lambda c, n: FakeEmbedder())
+    base = ["--config", str(cfg)]
+
+    c = runner.invoke(app, base + ["compare", "--backbones", "fake_a,fake_b", "--out", str(tmp_path / "rep")])
+    assert c.exit_code == 0, c.output
+    assert "fake_a" in c.output and (tmp_path / "rep" / "backbones.png").is_file()
+    assert (tmp_path / "rep" / "compare.json").is_file()
+
+    assert runner.invoke(app, base + ["train", "--force"]).exit_code == 0
+    r = runner.invoke(app, base + ["report", "--out", str(tmp_path / "rep")])
+    assert r.exit_code == 0, r.output
+    for name in ("metrics.json", "score_distributions.png", "confusion_test_set.png"):
+        assert (tmp_path / "rep" / name).is_file(), name
+    import json
+
+    m = json.loads((tmp_path / "rep" / "metrics.json").read_text())
+    assert m["model"] == "v1" and m["external_test_set"]["unknown_detection"]["images"] == 1

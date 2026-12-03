@@ -44,6 +44,9 @@ from imgsort.model.backbone import model_version_for
 from imgsort.training.dataset import build_dataset, without
 from imgsort.training.evaluate import EvalResult, evaluate as evaluate_decisions, evaluate_unknown, external_test_set
 from imgsort.training.trainer import TrainError, train_level1, train_level2
+from imgsort.training.compare import compare_backbones, score_set
+from imgsort.report import ReportError, eval_dict, plot_backbones, plot_confusion, plot_score_distributions, plot_training_curve, write_json
+from imgsort.model.backbone import load_backbone
 import torch
 from imgsort.actions.categories import merge_categories, rename_category
 from imgsort.actions.mover import MoveError
@@ -1272,3 +1275,148 @@ def models_use(ctx: typer.Context, model_id: str = typer.Argument(..., help="Mod
             f"[yellow]The backbone changed ({before} → {after}).[/yellow] "
             "Run [bold]imgsort index[/bold] to rebuild the index before sorting."
         )
+
+
+def make_named_embedder(config: Config, name: str) -> Embedder:
+    """A pretrained embedder for one backbone, for comparisons (tests replace this)."""
+    return TorchEmbedder(load_backbone(name, config.model.image_size, config.model.device))
+
+
+def _pct(v: float | None) -> str:
+    return "–" if v is None else f"{v:.1%}"
+
+
+@app.command()
+def compare(
+    ctx: typer.Context,
+    backbones: str = typer.Option(
+        "mobilenet_v3_large,efficientnet_b0,resnet50", "--backbones",
+        help="Comma-separated backbones (clip_vit_b32 needs the optional clip package).",
+    ),
+    out: Optional[Path] = typer.Option(None, "--out", help="Also write compare.json and figures here."),
+) -> None:
+    """Compare pretrained backbones on the library and test set: accuracy, unknown separation, speed.
+
+    The index is not changed. The first run downloads each backbone's weights once.
+    """
+    state: AppState = ctx.obj
+    cfg = state.load()
+    _require_library(cfg)
+    names = [n.strip() for n in backbones.split(",") if n.strip()]
+    status = console.status("", spinner="dots") if not state.quiet else nullcontext()
+    with status:
+        rows = compare_backbones(
+            cfg, names, lambda n: make_named_embedder(cfg, n),
+            on_backbone=lambda n: status.update(f"Embedding with {n}...") if not state.quiet else None,
+        )
+    table = Table(title="Backbone comparison (similarity only, threshold-free)", show_edge=False)
+    for col in ("Backbone", "Dim", "Images/s", "Leave-one-out acc.", "Test acc.", "Unknown AUC"):
+        table.add_column(col, justify="left" if col == "Backbone" else "right")
+    for r in rows:
+        if r.error:
+            table.add_row(r.name, "", "", f"[red]error: {r.error[:60]}[/red]", "", "")
+        else:
+            table.add_row(
+                r.name, str(r.dim), f"{r.images_per_second:.0f}", _pct(r.loo_accuracy),
+                _pct(r.test_accuracy), "–" if r.unknown_auc is None else f"{r.unknown_auc:.3f}",
+            )
+    console.print(table)
+    n_lib = next((r.n_library for r in rows if not r.error), 0)
+    console.print(f"[dim]{n_lib} library images; test set {cfg.test_set}. "
+                  "Unknown AUC 1.0 = known and unknown images perfectly separable by a threshold.[/dim]")
+    if out is not None:
+        try:
+            written = [
+                write_json({"backbones": [r.as_dict() for r in rows]}, out / "compare.json"),
+                plot_backbones(rows, out / "backbones.png"),
+            ]
+            for r in rows:
+                if r.error is None and len(r.scores.known_best):
+                    written.append(plot_score_distributions(
+                        r.scores, cfg.decision.low_threshold, cfg.decision.high_threshold,
+                        out / f"scores_{r.name}.png", f"{r.name}: best score per test image",
+                    ))
+        except ReportError as exc:
+            err_console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=2) from exc
+        for p in written:
+            console.print(f"[green]✓[/green] {p}")
+    if any(r.error for r in rows):
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def report(
+    ctx: typer.Context,
+    out: Path = typer.Option(Path("reports"), "--out", help="Folder for figures and metrics.json."),
+) -> None:
+    """Write evaluation figures and metrics for the active model (for the project report)."""
+    state: AppState = ctx.obj
+    cfg = state.load()
+    _require_library(cfg)
+    embedder = _load_embedder(cfg, state.quiet)
+    head, w = _active_model(cfg, embedder, quiet=True)
+    registry = ModelRegistry(cfg.models_dir)
+    model_name = registry.active_id or "level0"
+    with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(default_log_path(cfg.library)) as log:
+        index_data = store.load(embedder.model_version)
+        if len(index_data) == 0:
+            err_console.print("[red]The index is empty for the current model.[/red] Run [bold]imgsort index[/bold] first.")
+            raise typer.Exit(code=2)
+        ds = build_dataset(cfg, index_data, log)
+
+    metrics: dict = {"model": model_name, "model_version": embedder.model_version,
+                     "thresholds": {"low": cfg.decision.low_threshold, "high": cfg.decision.high_threshold,
+                                    "min_margin": cfg.decision.min_margin, "scoring": cfg.decision.scoring},
+                     "library_images": len(index_data)}
+    written: list[Path] = []
+    try:
+        if len(ds.test):
+            ref = without(index_data, set(ds.test.paths))
+            base = evaluate_decisions(ds.test.vectors, ds.test.labels, ref, cfg.decision, None, 1.0)
+            res = evaluate_decisions(ds.test.vectors, ds.test.labels, ref, cfg.decision, head, w) if head else base
+            metrics["library_test_split"] = {"similarity_only": eval_dict(base), "active": eval_dict(res)}
+            written.append(plot_confusion(res, out / "confusion_library_split.png", f"Library test split ({model_name})"))
+
+        known, unknown = external_test_set(cfg)
+        if known or unknown:
+            k_emb = embedder.embed_paths([p for p, _ in known])
+            k_label = dict(known)
+            k_labels = [k_label[p] for p in k_emb.paths]
+            u_emb = embedder.embed_paths(unknown)
+            ext: dict = {}
+            if k_labels:
+                base = evaluate_decisions(k_emb.vectors, k_labels, index_data, cfg.decision, None, 1.0)
+                res = evaluate_decisions(k_emb.vectors, k_labels, index_data, cfg.decision, head, w) if head else base
+                ext["similarity_only"], ext["active"] = eval_dict(base), eval_dict(res)
+                written.append(plot_confusion(res, out / "confusion_test_set.png", f"External test set ({model_name})"))
+            if len(u_emb.paths):
+                ext["unknown_detection"] = {
+                    "images": len(u_emb.paths),
+                    "similarity_only": evaluate_unknown(u_emb.vectors, index_data, cfg.decision, None, 1.0).rate,
+                    "active": evaluate_unknown(u_emb.vectors, index_data, cfg.decision, head, w).rate,
+                }
+            scores = score_set(cfg, index_data, k_emb.vectors, k_labels, u_emb.vectors)
+            ext["unknown_auc"] = scores.unknown_auc
+            metrics["external_test_set"] = ext
+            written.append(plot_score_distributions(
+                scores, cfg.decision.low_threshold, cfg.decision.high_threshold,
+                out / "score_distributions.png", f"Best score per test image ({embedder.model_version})",
+            ))
+
+        level2 = [r for r in registry.records if r.level == 2 and r.history]
+        if level2:
+            rec = level2[-1]
+            metrics["level2_training"] = {"model": rec.id, "history": rec.history, "metrics": rec.metrics}
+            written.append(plot_training_curve(rec.history, out / "level2_training.png", f"Level 2 fine-tuning ({rec.id})"))
+        metrics["models"] = [
+            {"id": r.id, "level": r.level, "active": r.id == registry.active_id, "fusion_weight": r.fusion_weight,
+             "metrics": r.metrics, "backbone_version": r.backbone_version}
+            for r in registry.records
+        ]
+        written.append(write_json(metrics, out / "metrics.json"))
+    except ReportError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2) from exc
+    for p in written:
+        console.print(f"[green]✓[/green] {p}")
