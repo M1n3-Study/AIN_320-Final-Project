@@ -132,10 +132,13 @@ def run_scan(
     on_total: Callable[[int], None] | None = None,
     log: ActivityLog | None = None,
     duplicates: DuplicateIndex | None = None,
+    files: list[tuple[Path, ScanTarget]] | None = None,
 ) -> ScanReport:
     """Score every image in ``targets`` and decide where it would go (no file changes).
 
     Args:
+        files: Process exactly these files (e.g. from the watcher) instead of
+            walking ``targets``.
         index: Library embeddings; must use the embedder's model version.
         progress: Called with the number of images processed.
         on_total: Called once with the number of images to embed.
@@ -156,36 +159,42 @@ def run_scan(
         )
 
     report = ScanReport()
+    candidates: list[tuple[Path, ScanTarget]] = []
+    if files is not None:
+        candidates = [(Path(p), t) for p, t in files if Path(p).is_file()]
+    else:
+        for target in targets:
+            if not target.path.is_dir():
+                report.missing_folders.append(target.path)
+                continue
+            found = scan_folder(target.path, config.exclude, recursive=target.recursive)
+            report.skipped.update(found.skipped)
+            candidates.extend((path, target) for path in found.candidates)
+
     to_embed: list[tuple[Path, ScanTarget]] = []
-    for target in targets:
-        if not target.path.is_dir():
-            report.missing_folders.append(target.path)
+    for path, target in candidates:
+        if _is_within(path, config.library):  # a recursive parent source must never enter the library
             continue
-        found = scan_folder(target.path, config.exclude, recursive=target.recursive)
-        report.skipped.update(found.skipped)
-        for path in found.candidates:
-            if _is_within(path, config.library):  # a recursive parent source must never enter the library
+        size = image_dimensions(path)
+        if size is None:
+            report.errors[path] = "cannot read image"
+            continue
+        if too_small(size, config.exclude.min_image_size_px):
+            report.skipped[path] = f"too small ({size[0]}×{size[1]} px)"
+            continue
+        if target.action == "copy" and log is not None:
+            previous = log.already_copied(path, sha256_of(path))
+            if previous is not None:
+                report.skipped[path] = f"already copied to {previous.dest_path}"
                 continue
-            size = image_dimensions(path)
-            if size is None:
-                report.errors[path] = "cannot read image"
+        if duplicates is not None:
+            fp = fingerprint(path)
+            match = duplicates.find(fp)
+            if match is not None:
+                report.duplicates[path] = match
                 continue
-            if too_small(size, config.exclude.min_image_size_px):
-                report.skipped[path] = f"too small ({size[0]}×{size[1]} px)"
-                continue
-            if target.action == "copy" and log is not None:
-                previous = log.already_copied(path, sha256_of(path))
-                if previous is not None:
-                    report.skipped[path] = f"already copied to {previous.dest_path}"
-                    continue
-            if duplicates is not None:
-                fp = fingerprint(path)
-                match = duplicates.find(fp)
-                if match is not None:
-                    report.duplicates[path] = match
-                    continue
-                duplicates.add(path, fp)  # catch copies of this file later in the batch
-            to_embed.append((path, target))
+            duplicates.add(path, fp)  # catch copies of this file later in the batch
+        to_embed.append((path, target))
 
     if on_total is not None:
         on_total(len(to_embed))

@@ -100,6 +100,14 @@ class DuplicatesConfig:
 
 
 @dataclass(frozen=True)
+class WatchConfig:
+    """Continuous sorting (``imgsort watch``)."""
+
+    settle_seconds: float = 2.0  # a file must stop changing this long before it is sorted
+    poll_interval: float = 1.0  # seconds between checks of the queue
+
+
+@dataclass(frozen=True)
 class SafetyConfig:
     """Safety defaults."""
 
@@ -119,6 +127,7 @@ class Config:
     decision: DecisionConfig = field(default_factory=DecisionConfig)
     training: TrainingConfig = field(default_factory=TrainingConfig)
     duplicates: DuplicatesConfig = field(default_factory=DuplicatesConfig)
+    watch: WatchConfig = field(default_factory=WatchConfig)
     safety: SafetyConfig = field(default_factory=SafetyConfig)
 
     @property
@@ -189,6 +198,7 @@ def config_from_dict(raw: Any, base_dir: Path | None = None) -> Config:
         decision=_build_section(DecisionConfig, raw.get("decision"), "decision"),
         training=_build_section(TrainingConfig, raw.get("training"), "training"),
         duplicates=_build_section(DuplicatesConfig, raw.get("duplicates"), "duplicates"),
+        watch=_build_section(WatchConfig, raw.get("watch"), "watch"),
         safety=_build_section(SafetyConfig, raw.get("safety"), "safety"),
     )
     _validate(config)
@@ -311,6 +321,10 @@ def _validate(config: Config) -> None:
         if getattr(t, name) <= 0:
             raise ConfigError(f"training.{name} must be positive")
 
+    if config.watch.settle_seconds < 0:
+        raise ConfigError("watch.settle_seconds must not be negative")
+    if config.watch.poll_interval <= 0:
+        raise ConfigError("watch.poll_interval must be positive")
     if not 0 <= config.duplicates.near_max_distance <= 64:
         raise ConfigError("duplicates.near_max_distance must be between 0 and 64")
 

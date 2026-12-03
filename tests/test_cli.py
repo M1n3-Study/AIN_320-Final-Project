@@ -186,6 +186,17 @@ def test_sources_commands(tmp_path, monkeypatch) -> None:
     assert bad.exit_code == 2 and "library can never be a source" in bad.output
 
 
+def test_watch_without_watch_folders_fails(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("library: lib\nsources:\n  - {path: Scans, mode: scan}\n", encoding="utf-8")
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "Scans").mkdir()
+    result = runner.invoke(app, ["--config", str(cfg), "watch"])
+    assert result.exit_code == 2
+    assert "No folders to watch" in result.output
+
+
 def test_move_flag_requires_folder(tmp_path, monkeypatch) -> None:
     cfg, _, _ = _scan_setup(tmp_path, monkeypatch)
     result = runner.invoke(app, ["--config", str(cfg), "scan", "--move"])

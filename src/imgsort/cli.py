@@ -32,6 +32,10 @@ from imgsort.actions.mover import FileOpResult
 from imgsort.actions.undo import UndoStatus, plan_undo, undo_last
 from imgsort.pipeline import ScanError, ScanItem, apply_scan, run_scan, scan_targets
 from imgsort.sources.registry import add_source, list_sources, remove_source, set_enabled
+from imgsort.ingestion.job_queue import SettlingQueue
+from imgsort.pipeline import ScanTarget
+from imgsort.sources.scanner import scan_folder
+from imgsort.sources.watcher import SourceWatcher, run_watch, watch_targets
 from imgsort.status import collect_status
 
 app = typer.Typer(
@@ -641,3 +645,112 @@ def sources_disable(ctx: typer.Context, path: str = typer.Argument(...)) -> None
     state: AppState = ctx.obj
     src = _registry_call(set_enabled, state.config_path, path, False)
     console.print(f"[green]✓[/green] Disabled {src.path}")
+
+
+@app.command()
+def watch(
+    ctx: typer.Context,
+    dry_run: Optional[bool] = typer.Option(
+        None,
+        "--dry-run/--apply",
+        help="Preview only, or move/copy files. Default: dry run if no scan has run yet, else apply.",
+        show_default=False,
+    ),
+    backlog: bool = typer.Option(
+        False, "--backlog", help="Also sort images already in the folders (default: only new ones)."
+    ),
+) -> None:
+    """Watch the sources and sort new images as they arrive (Ctrl+C to stop)."""
+    import logging
+    import signal
+
+    state: AppState = ctx.obj
+    cfg = state.load()
+    _require_library(cfg)
+    targets = watch_targets(cfg)
+    if not targets:
+        err_console.print(
+            "[red]No folders to watch.[/red] Sources need mode 'watch', must be enabled and must exist."
+        )
+        raise typer.Exit(code=2)
+
+    embedder = _load_embedder(cfg, state.quiet)
+    log_file = default_log_path(cfg.library).with_name("watch.log")
+    file_log = logging.getLogger("imgsort.watch")
+    file_log.setLevel(logging.INFO)
+    handler = logging.FileHandler(log_file, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    file_log.addHandler(handler)
+
+    stop = {"requested": False}
+
+    def on_sigint(signum, frame) -> None:  # noqa: ARG001
+        if stop["requested"]:
+            raise KeyboardInterrupt
+        stop["requested"] = True
+        console.print("\n[yellow]Stopping after the current batch... (Ctrl+C again to force)[/yellow]")
+
+    with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(
+        default_log_path(cfg.library)
+    ) as log:
+        if len(store.load(embedder.model_version)) == 0:
+            err_console.print("[red]The index is empty.[/red] Run [bold]imgsort index[/bold] first.")
+            file_log.removeHandler(handler)
+            handler.close()
+            raise typer.Exit(code=2)
+        if dry_run is None:
+            dry_run = cfg.safety.first_scan_dry_run and log.get_meta(FIRST_SCAN_META) is None
+
+        queue: SettlingQueue[ScanTarget] = SettlingQueue(cfg.watch.settle_seconds)
+        if backlog:
+            for t in targets:
+                for path in scan_folder(t.path, cfg.exclude, recursive=t.recursive).candidates:
+                    queue.offer(path, t)
+
+        def on_batch(report, applied) -> None:
+            ops = {a.item.path: a.op for a in applied.applied} if applied else {}
+            errs = applied.errors if applied else {}
+            for item in report.items:
+                if not state.quiet or item.path in errs:
+                    _print_item(item, cfg, state.verbose, ops.get(item.path), errs.get(item.path))
+                if item.path in ops:
+                    file_log.info("%s %s -> %s (%s)", item.action, item.path, ops[item.path].destination, item.result.decision.value)
+                elif item.path in errs:
+                    file_log.error("%s: %s", item.path, errs[item.path])
+                else:
+                    file_log.info("dry-run %s -> %s/ (%s)", item.path, item.destination, item.result.decision.value)
+            for path, match in report.duplicates.items():
+                if not state.quiet:
+                    console.print(f"[dim]Duplicate ({match.kind}) left in place: {short_name(path.name)}[/dim]")
+                file_log.info("duplicate %s of %s", path, match.existing)
+            for path, err in report.errors.items():
+                err_console.print(f"[yellow]Error:[/yellow] {path.name}: {err}")
+                file_log.error("%s: %s", path, err)
+
+        watcher = SourceWatcher(cfg, queue)
+        mode = "DRY RUN (nothing is moved)" if dry_run else "sorting"
+        console.print(f"[bold]Watching[/bold] {len(targets)} folder(s), {mode}. Press Ctrl+C to stop.")
+        for t in targets:
+            console.print(f"  {t.path} ({t.action}{', recursive' if t.recursive else ''})")
+        file_log.info("watch started (%s), folders: %s", mode, ", ".join(str(t.path) for t in targets))
+
+        previous = signal.signal(signal.SIGINT, on_sigint)
+        watcher.start()
+        try:
+            stats = run_watch(
+                cfg, embedder, store, log, queue,
+                dry_run=dry_run, should_stop=lambda: stop["requested"], on_batch=on_batch,
+            )
+        finally:
+            watcher.stop()
+            signal.signal(signal.SIGINT, previous)
+            log.set_meta(FIRST_SCAN_META, "1")
+
+    verb = "Previewed" if dry_run else "Sorted"
+    console.print(
+        f"{verb} {stats.sorted if not dry_run else '-'} images in {stats.batches} batches; "
+        f"{stats.duplicates} duplicates left in place; {stats.errors} errors. Log: {log_file}"
+    )
+    file_log.info("watch stopped: %s", stats)
+    file_log.removeHandler(handler)
+    handler.close()
