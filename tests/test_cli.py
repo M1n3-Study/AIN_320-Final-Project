@@ -278,6 +278,53 @@ def test_move_flag_requires_folder(tmp_path, monkeypatch) -> None:
     assert result.exit_code == 2
 
 
+def test_sort_indexes_new_library_images_then_scans(tmp_path, monkeypatch) -> None:
+    from tests.fakes import make_image
+
+    cfg, red, grey = _scan_setup(tmp_path, monkeypatch)
+    make_image(tmp_path / "lib" / "Reds" / "extra.png", (210, 30, 25))  # added by hand, not indexed yet
+
+    first = runner.invoke(app, ["--config", str(cfg), "sort"])
+    assert first.exit_code == 0, first.output
+    assert "Step 1/2" in first.output and "1 added" in first.output
+    assert "Step 2/2" in first.output and "First scan" in first.output and "DRY RUN" in first.output
+    assert red.exists() and grey.exists()
+
+    second = runner.invoke(app, ["--config", str(cfg), "sort"])
+    assert second.exit_code == 0, second.output
+    assert "4 unchanged" in second.output
+    assert (tmp_path / "lib" / "Reds" / "new.png").exists()
+    assert (tmp_path / "lib" / "_Unsorted" / "grey.png").exists()
+    assert not red.exists()
+
+
+def test_sort_folder_dry_run_leaves_files(tmp_path, monkeypatch) -> None:
+    from tests.fakes import make_image
+
+    cfg, _, _ = _scan_setup(tmp_path, monkeypatch)
+    usb = make_image(tmp_path / "usb" / "pic.png", (228, 22, 20))
+    result = runner.invoke(app, ["--config", str(cfg), "sort", str(tmp_path / "usb"), "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert "would copy to Reds/" in result.output
+    assert usb.exists() and not (tmp_path / "lib" / "Reds" / "pic.png").exists()
+
+
+def test_sort_with_empty_library_moves_nothing(tmp_path, monkeypatch) -> None:
+    from imgsort import cli
+    from tests.fakes import FakeEmbedder, make_image
+
+    monkeypatch.setattr(cli, "make_embedder", lambda cfg: FakeEmbedder())
+    monkeypatch.chdir(tmp_path)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("library: lib\nsources:\n  - path: Downloads\n", encoding="utf-8")
+    (tmp_path / "lib").mkdir()
+    new = make_image(tmp_path / "Downloads" / "new.png", (225, 25, 20))
+    result = runner.invoke(app, ["--config", str(cfg), "sort", "--apply"])
+    assert result.exit_code == 2
+    assert "no example images" in result.output
+    assert new.exists()
+
+
 def test_scan_without_index_fails(tmp_path, monkeypatch) -> None:
     from imgsort import cli
     from tests.fakes import FakeEmbedder

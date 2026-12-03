@@ -108,6 +108,8 @@ imgsort sources list
 
 ### Option A: one-time scan
 
+**Shortcut:** `imgsort sort` runs `index` and then `scan` in one step, so images you added to the library by hand are used right away. It takes the same options as `scan` (`--dry-run`, `--apply`, a FOLDER, `--move`).
+
 ```bat
 imgsort scan
 ```
@@ -266,6 +268,7 @@ Global options work with any command: `-v` (more detail), `-q` (quiet), `-c path
 |---|---|
 | See what's set up | `imgsort status` |
 | Add new library images to the index | `imgsort index` |
+| **Everything in one step** (index new library images, then sort) | `imgsort sort` (preview: `imgsort sort --dry-run`) |
 | Preview sorting | `imgsort scan --dry-run` |
 | Sort now | `imgsort scan --apply` |
 | Sort automatically | `imgsort watch` |

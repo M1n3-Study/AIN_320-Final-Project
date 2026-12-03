@@ -240,7 +240,13 @@ def index(
     if state.verbose:
         device = getattr(embedder, "device", "n/a")
         console.print(f"Model {embedder.model_version} on {device}")
+    _run_index(state, cfg, embedder, rebuild=rebuild, batch_size=batch_size, show_table=True)
 
+
+def _run_index(
+    state: AppState, cfg: Config, embedder: Embedder, rebuild: bool, batch_size: int, show_table: bool
+) -> int:
+    """Update the library index, print the result and return the number of indexed images."""
     progress = Progress(
         TextColumn("Embedding"),
         BarColumn(),
@@ -271,7 +277,7 @@ def index(
     for version, n in report.dropped_versions.items():
         console.print(f"Removed {n} entries of old model version {version}")
 
-    if not state.quiet and report.category_counts:
+    if show_table and not state.quiet and report.category_counts:
         table = Table(title="Index", show_edge=False)
         table.add_column("Category")
         table.add_column("Images", justify="right")
@@ -291,6 +297,7 @@ def index(
             "[yellow]The index is empty.[/yellow] Put example images in category folders inside "
             f"{cfg.library}."
         )
+    return report.total
 
 
 _DECISION_STYLE = {
@@ -375,6 +382,13 @@ def scan(
     state: AppState = ctx.obj
     cfg = state.load()
     _require_library(cfg)
+    targets = _scan_targets_or_exit(cfg, folder, move)
+    embedder = _load_embedder(cfg, state.quiet)
+    _run_scan(state, cfg, embedder, targets, dry_run=dry_run, batch_size=batch_size)
+
+
+def _scan_targets_or_exit(cfg: Config, folder: Optional[Path], move: bool):
+    """Folders to scan (configured sources, or FOLDER), or print the problem and exit with code 2."""
     if move and folder is None:
         err_console.print("[red]--move only applies to a FOLDER argument;[/red] sources use their own action.")
         raise typer.Exit(code=2)
@@ -386,8 +400,13 @@ def scan(
     if not targets:
         err_console.print("[red]No enabled sources.[/red] Add one to the config or pass a FOLDER.")
         raise typer.Exit(code=2)
+    return targets
 
-    embedder = _load_embedder(cfg, state.quiet)
+
+def _run_scan(
+    state: AppState, cfg: Config, embedder: Embedder, targets, dry_run: Optional[bool], batch_size: int
+) -> None:
+    """Score the images in the targets, then preview (dry run) or move/copy them, and print a summary."""
     head, fusion_weight = _active_model(cfg, embedder, state.quiet)
     with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(
         default_log_path(cfg.library)
@@ -496,6 +515,40 @@ def scan(
         console.print("[yellow]No images found in the scanned folders.[/yellow]")
     if applied is not None and applied.errors:
         raise typer.Exit(code=1)
+
+
+@app.command()
+def sort(
+    ctx: typer.Context,
+    folder: Optional[Path] = typer.Argument(
+        None, help="Sort only this folder (e.g. a USB drive) instead of the configured sources."
+    ),
+    dry_run: Optional[bool] = typer.Option(
+        None,
+        "--dry-run/--apply",
+        help="Preview only, or move/copy files. Default: dry run for the first scan, then apply.",
+        show_default=False,
+    ),
+    move: bool = typer.Option(
+        False, "--move", help="With FOLDER: move files instead of copying them (default: copy)."
+    ),
+    batch_size: int = typer.Option(32, "--batch-size", min=1, help="Images per model batch."),
+) -> None:
+    """One step: update the index (new library images), then scan the sources. Same as index + scan."""
+    state: AppState = ctx.obj
+    cfg = state.load()
+    _require_library(cfg)
+    targets = _scan_targets_or_exit(cfg, folder, move)
+    embedder = _load_embedder(cfg, state.quiet)
+    if not state.quiet:
+        console.print("[bold]Step 1/2:[/bold] updating the library index")
+    total = _run_index(state, cfg, embedder, rebuild=False, batch_size=batch_size, show_table=state.verbose)
+    if total == 0:
+        err_console.print("[red]Nothing to sort into:[/red] the library has no example images yet.")
+        raise typer.Exit(code=2)
+    if not state.quiet:
+        console.print("\n[bold]Step 2/2:[/bold] sorting new images")
+    _run_scan(state, cfg, embedder, targets, dry_run=dry_run, batch_size=batch_size)
 
 
 @app.command()

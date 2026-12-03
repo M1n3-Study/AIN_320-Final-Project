@@ -66,6 +66,7 @@ Training **from scratch** is out of scope. It is far too costly for a laptop and
 | `imgsort init` | Choose library folder, create settings file |
 | `imgsort sources add / remove / list` | Manage source folders (move or copy, with or without sub-folders) |
 | `imgsort index` | Compute and cache embeddings of all library images |
+| `imgsort sort [FOLDER]` | One step: update the index with new library images, then scan (`index` + `scan`) |
 | `imgsort scan [FOLDER]` | Sort images now in the sources, or in one given folder (e.g. a USB drive) |
 | `imgsort watch` | Run continuously and sort new images as they arrive |
 | `--dry-run` | Option for `scan` / `watch`: show decisions and scores, move nothing |
