@@ -102,3 +102,78 @@ def test_model_version_mismatch_rejected(setup) -> None:
 
     with pytest.raises(ScanError, match="rebuild"):
         run_scan(cfg, Other(), index, scan_targets(cfg))
+
+
+# --- apply_scan -------------------------------------------------------------
+
+from imgsort.actions.activity_log import ActionKind, ActivityLog, default_log_path  # noqa: E402
+from imgsort.pipeline import apply_scan  # noqa: E402
+
+
+def _apply(cfg, index, targets):
+    with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(
+        default_log_path(cfg.library)
+    ) as log:
+        report = run_scan(cfg, FakeEmbedder(), index, targets, log=log)
+        applied = apply_scan(cfg, report, store, log, FakeEmbedder.model_version, "batch1")
+        return report, applied, store.count(FakeEmbedder.model_version), log.recent(50)
+
+
+def test_apply_moves_logs_and_indexes(setup) -> None:
+    cfg, index = setup
+    src = cfg.sources[0].path
+    red = make_image(src / "new_red.png", RED)
+    grey = make_image(src / "grey.png", (128, 128, 128))
+    make_image(cfg.library / "Reds" / "new_red.png", (200, 0, 0))  # name clash in the category
+
+    report, applied, n_indexed, actions = _apply(cfg, index, scan_targets(cfg))
+
+    assert not red.exists() and not grey.exists()
+    dests = {a.item.path.name: a.op.destination for a in applied.applied}
+    assert dests["new_red.png"] == cfg.library / "Reds" / "new_red (1).png"
+    assert dests["grey.png"] == cfg.unsorted_path / "grey.png"
+    assert (cfg.library / "Reds" / "new_red.png").exists()  # existing file untouched
+    # Only the auto-sorted image joins the index.
+    assert n_indexed == len(index) + 1
+    assert {a.item.path.name: a.indexed for a in applied.applied} == {"new_red.png": True, "grey.png": False}
+    # Every action is logged with its decision and model version.
+    assert len(actions) == 2
+    by_src = {a.source_path.name: a for a in actions}
+    assert by_src["new_red.png"].kind == ActionKind.MOVE
+    assert by_src["new_red.png"].category == "Reds"
+    assert by_src["new_red.png"].dest_path == dests["new_red.png"]
+    assert by_src["grey.png"].decision == "unknown"
+    assert all(a.model_version == "fake/v1" and a.batch_id == "batch1" for a in actions)
+
+
+def test_apply_copy_target_keeps_source_and_skips_repeat(setup, tmp_path: Path) -> None:
+    cfg, index = setup
+    usb = make_image(tmp_path / "usb" / "b.png", BLUE)
+    targets = scan_targets(cfg, tmp_path / "usb")  # explicit folder: copy by default
+    _, applied, _, actions = _apply(cfg, index, targets)
+    assert usb.exists()
+    assert applied.applied[0].op.destination == cfg.library / "Blues" / "b.png"
+    assert actions[0].kind == ActionKind.COPY
+
+    report, applied2, _, _ = _apply(cfg, index, targets)
+    assert applied2.applied == []
+    assert "already copied" in report.skipped[usb]
+
+
+def test_apply_error_on_one_file_continues(setup, tmp_path: Path) -> None:
+    cfg, index = setup
+    src = cfg.sources[0].path
+    make_image(src / "r.png", RED)
+    make_image(src / "b.png", BLUE)
+    import shutil
+
+    with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(
+        default_log_path(cfg.library)
+    ) as log:
+        report = run_scan(cfg, FakeEmbedder(), index, scan_targets(cfg))
+        shutil.rmtree(cfg.library / "Blues")  # category folder vanished after scoring
+        applied = apply_scan(cfg, report, store, log, "fake/v1", "b")
+    assert [a.item.path.name for a in applied.applied] == ["r.png"]
+    assert list(applied.errors) == [src / "b.png"]
+    assert (src / "b.png").exists()  # not moved, not lost
+    assert not (cfg.library / "Blues").exists()  # category folders are never created

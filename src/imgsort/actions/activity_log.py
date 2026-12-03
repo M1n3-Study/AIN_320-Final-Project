@@ -179,7 +179,20 @@ class ActivityLog:
                 (time.time(), note, action_id),
             )
 
+    def set_meta(self, key: str, value: str) -> None:
+        """Store a small app state value (e.g. that a first scan has run)."""
+        if key == "schema_version":
+            raise ValueError("schema_version is managed internally")
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value)
+            )
+
     # -- reads -----------------------------------------------------------------
+
+    def get_meta(self, key: str) -> str | None:
+        row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return None if row is None else str(row[0])
 
     def get(self, action_id: int) -> Action | None:
         row = self._conn.execute(f"SELECT {_COLUMNS} FROM actions WHERE id = ?", (action_id,)).fetchone()

@@ -26,7 +26,9 @@ from imgsort.index.store import IndexStore, default_index_path
 from imgsort.library import init_project
 from imgsort.model.backbone import BackboneError
 from imgsort.model.embedder import Embedder, TorchEmbedder
-from imgsort.pipeline import ScanError, ScanItem, run_scan, scan_targets
+from imgsort.actions.activity_log import ActivityLog, default_log_path, new_batch_id
+from imgsort.actions.mover import FileOpResult
+from imgsort.pipeline import ScanError, ScanItem, apply_scan, run_scan, scan_targets
 from imgsort.status import collect_status
 
 app = typer.Typer(
@@ -260,21 +262,37 @@ def short_name(name: str, max_len: int = 48) -> str:
     return stem[: max(1, max_len - len(tail))] + tail
 
 
-def _print_item(item: ScanItem, cfg: Config, verbose: bool) -> None:
+def _print_item(
+    item: ScanItem, cfg: Config, verbose: bool, op: FileOpResult | None = None, error: str | None = None
+) -> None:
     r = item.result
     style = _DECISION_STYLE[r.decision]
     name = item.path.name if verbose else short_name(item.path.name)
     console.print(f"[bold]\\[image][/bold] {name}   [dim]({item.source})[/dim]")
     scores = " │ ".join(f"{c.category} {c.score:.3f}" for c in r.top)
     console.print(f"        {scores}")
-    dest = f"{item.destination.relative_to(cfg.library).as_posix()}/"
-    if r.decision == Decision.AUTO_SORT:
-        line = f"→ would move to {dest}"
+    if error is not None:
+        console.print(f"        [red]→ not moved: {error}[/red]")
+        return
+    if op is not None:
+        verb = "copied" if item.action == "copy" else "moved"
+        dest = op.destination.relative_to(cfg.library).as_posix()
+        rename = "  [dim](renamed: name was taken)[/dim]" if op.renamed else ""
+        prefix = "" if r.decision == Decision.AUTO_SORT else f"{_REASON_TEXT[r.reason]} → "
+        line = f"→ {prefix}{verb} to {dest}{rename}"
     else:
-        line = f"→ {_REASON_TEXT[r.reason]} → {dest}"
+        dest = f"{item.destination.relative_to(cfg.library).as_posix()}/"
+        verb = "copy" if item.action == "copy" else "move"
+        if r.decision == Decision.AUTO_SORT:
+            line = f"→ would {verb} to {dest}"
+        else:
+            line = f"→ {_REASON_TEXT[r.reason]} → {dest}"
     if verbose and r.margin is not None:
         line += f"  [dim](best {r.best:.3f}, margin {r.margin:.3f})[/dim]"
     console.print(f"        [{style}]{line}[/{style}]")
+
+
+FIRST_SCAN_META = "first_scan_done"
 
 
 @app.command()
@@ -283,23 +301,26 @@ def scan(
     folder: Optional[Path] = typer.Argument(
         None, help="Scan only this folder (e.g. a USB drive) instead of the configured sources."
     ),
-    dry_run: bool = typer.Option(
-        True, "--dry-run/--apply", help="Show what would happen without moving files."
+    dry_run: Optional[bool] = typer.Option(
+        None,
+        "--dry-run/--apply",
+        help="Preview only, or move/copy files. Default: dry run for the first scan, then apply.",
+        show_default=False,
+    ),
+    move: bool = typer.Option(
+        False, "--move", help="With FOLDER: move files instead of copying them (default: copy)."
     ),
     batch_size: int = typer.Option(32, "--batch-size", min=1, help="Images per model batch."),
 ) -> None:
-    """Sort images from the sources (Phase 1: dry-run only, nothing is moved)."""
+    """Sort images from the sources into library categories (or _Unsorted/)."""
     state: AppState = ctx.obj
-    if not dry_run:
-        err_console.print(
-            "[red]--apply is not available yet.[/red] Moving files arrives in Phase 2; "
-            "use --dry-run to preview."
-        )
-        raise typer.Exit(code=2)
     cfg = state.load()
     _require_library(cfg)
+    if move and folder is None:
+        err_console.print("[red]--move only applies to a FOLDER argument;[/red] sources use their own action.")
+        raise typer.Exit(code=2)
     try:
-        targets = scan_targets(cfg, folder)
+        targets = scan_targets(cfg, folder, action="move" if move else "copy")
     except ScanError as exc:
         err_console.print(f"[red]Scan failed:[/red] {exc}")
         raise typer.Exit(code=2) from exc
@@ -308,45 +329,69 @@ def scan(
         raise typer.Exit(code=2)
 
     embedder = _load_embedder(cfg, state.quiet)
-    with IndexStore(default_index_path(cfg.library)) as store:
+    with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(
+        default_log_path(cfg.library)
+    ) as log:
+        if dry_run is None:
+            first = cfg.safety.first_scan_dry_run and log.get_meta(FIRST_SCAN_META) is None
+            dry_run = first
+            if first and not state.quiet:
+                console.print(
+                    "[cyan]First scan: running as a dry run for safety.[/cyan] "
+                    "Run again (or use --apply) to move files.\n"
+                )
+
         index_data = store.load(embedder.model_version)
         other_versions = [v for v in store.model_versions() if v != embedder.model_version]
-    if len(index_data) == 0 and other_versions:
-        err_console.print(
-            f"[red]Scan failed:[/red] the index was built with {other_versions[0]}, but the model is "
-            f"{embedder.model_version}. Run [bold]imgsort index[/bold] to rebuild it."
-        )
-        raise typer.Exit(code=2)
-
-    progress = Progress(
-        TextColumn("Scanning"),
-        BarColumn(),
-        MofNCompleteColumn(),
-        TimeRemainingColumn(),
-        console=console,
-        disable=state.quiet,
-        transient=True,
-    )
-    task = progress.add_task("scan", total=0)
-    try:
-        with progress:
-            report = run_scan(
-                cfg,
-                embedder,
-                index_data,
-                targets,
-                batch_size=batch_size,
-                progress=lambda n: progress.advance(task, n),
-                on_total=lambda total: progress.update(task, total=total),
+        if len(index_data) == 0 and other_versions:
+            err_console.print(
+                f"[red]Scan failed:[/red] the index was built with {other_versions[0]}, but the model is "
+                f"{embedder.model_version}. Run [bold]imgsort index[/bold] to rebuild it."
             )
-    except ScanError as exc:
-        err_console.print(f"[red]Scan failed:[/red] {exc}")
-        raise typer.Exit(code=2) from exc
+            raise typer.Exit(code=2)
 
-    if not state.quiet:
-        console.print("[bold cyan]DRY RUN[/bold cyan]: no files are moved.\n")
-        for item in report.items:
-            _print_item(item, cfg, state.verbose)
+        progress = Progress(
+            TextColumn("Scanning"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeRemainingColumn(),
+            console=console,
+            disable=state.quiet,
+            transient=True,
+        )
+        task = progress.add_task("scan", total=0)
+        try:
+            with progress:
+                report = run_scan(
+                    cfg,
+                    embedder,
+                    index_data,
+                    targets,
+                    batch_size=batch_size,
+                    progress=lambda n: progress.advance(task, n),
+                    on_total=lambda total: progress.update(task, total=total),
+                    log=log,
+                )
+        except ScanError as exc:
+            err_console.print(f"[red]Scan failed:[/red] {exc}")
+            raise typer.Exit(code=2) from exc
+
+        applied = None
+        if dry_run:
+            if not state.quiet:
+                console.print("[bold cyan]DRY RUN[/bold cyan]: no files are moved.\n")
+                for item in report.items:
+                    _print_item(item, cfg, state.verbose)
+        else:
+            def on_item(item: ScanItem, op: FileOpResult | None, error: str | None) -> None:
+                if not state.quiet or error is not None:
+                    _print_item(item, cfg, state.verbose, op, error)
+
+            applied = apply_scan(
+                cfg, report, store, log, embedder.model_version, new_batch_id(), on_item=on_item
+            )
+        log.set_meta(FIRST_SCAN_META, "1")
+
     for path in report.missing_folders:
         err_console.print(f"[yellow]Source folder not found:[/yellow] {path}")
     for path, err in report.errors.items():
@@ -355,18 +400,32 @@ def scan(
         for path, why in report.skipped.items():
             console.print(f"[dim]Skipped {path.name}: {why}[/dim]")
 
-    table = Table(title="Summary (dry run)", show_edge=False)
+    def n_done(decision: Decision) -> str:
+        if applied is None:
+            return str(report.count(decision))
+        return str(sum(1 for a in applied.applied if a.item.result.decision == decision))
+
+    title = "Summary (dry run)" if dry_run else "Summary"
+    table = Table(title=title, show_edge=False)
     table.add_column("Result")
     table.add_column("Images", justify="right")
-    table.add_row("[green]Would auto-sort[/green]", str(report.count(Decision.AUTO_SORT)))
-    table.add_row("[yellow]Uncertain → _Unsorted[/yellow]", str(report.count(Decision.UNCERTAIN)))
-    table.add_row("[red]Unknown → _Unsorted[/red]", str(report.count(Decision.UNKNOWN)))
+    table.add_row(f"[green]{'Would auto-sort' if dry_run else 'Auto-sorted'}[/green]", n_done(Decision.AUTO_SORT))
+    table.add_row("[yellow]Uncertain → _Unsorted[/yellow]", n_done(Decision.UNCERTAIN))
+    table.add_row("[red]Unknown → _Unsorted[/red]", n_done(Decision.UNKNOWN))
     table.add_row("Skipped", str(len(report.skipped)))
-    table.add_row("Errors", str(len(report.errors)))
+    n_errors = len(report.errors) + (len(applied.errors) if applied else 0)
+    table.add_row("Errors", str(n_errors))
     console.print()
     console.print(table)
+    if applied is not None and applied.applied:
+        console.print(
+            f"Batch [bold]{applied.batch_id}[/bold]: {len(applied.applied)} files. "
+            f"Undo with [bold]imgsort undo {len(applied.applied)}[/bold]."
+        )
     if not report.items and not report.errors:
         console.print("[yellow]No images found in the scanned folders.[/yellow]")
+    if applied is not None and applied.errors:
+        raise typer.Exit(code=1)
 
 
 @app.command()

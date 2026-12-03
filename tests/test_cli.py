@@ -94,10 +94,68 @@ def test_scan_dry_run_command(tmp_path, monkeypatch) -> None:
     assert new.exists()
 
 
-def test_scan_apply_not_available_yet(tmp_path) -> None:
-    result = runner.invoke(app, ["--config", str(tmp_path / "c.yaml"), "scan", "--apply"])
+def _scan_setup(tmp_path, monkeypatch):
+    from imgsort import cli
+    from tests.fakes import FakeEmbedder, make_image
+
+    monkeypatch.setattr(cli, "make_embedder", lambda cfg: FakeEmbedder())
+    monkeypatch.chdir(tmp_path)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(
+        "library: lib\nsources:\n  - path: Downloads\n"
+        "decision: {high_threshold: 0.95, low_threshold: 0.8}\n",
+        encoding="utf-8",
+    )
+    for i in range(3):
+        make_image(tmp_path / "lib" / "Reds" / f"{i}.png", (230 - 10 * i, 20, 20))
+    red = make_image(tmp_path / "Downloads" / "new.png", (225, 25, 20))
+    grey = make_image(tmp_path / "Downloads" / "grey.png", (128, 128, 128))
+    assert runner.invoke(app, ["--config", str(cfg), "index"]).exit_code == 0
+    return cfg, red, grey
+
+
+def test_first_scan_defaults_to_dry_run_then_applies(tmp_path, monkeypatch) -> None:
+    cfg, red, grey = _scan_setup(tmp_path, monkeypatch)
+
+    first = runner.invoke(app, ["--config", str(cfg), "scan"])
+    assert first.exit_code == 0, first.output
+    assert "First scan" in first.output and "DRY RUN" in first.output
+    assert red.exists() and grey.exists()
+
+    second = runner.invoke(app, ["--config", str(cfg), "scan"])
+    assert second.exit_code == 0, second.output
+    assert "moved to Reds/new.png" in second.output
+    assert not red.exists() and not grey.exists()
+    assert (tmp_path / "lib" / "Reds" / "new.png").exists()
+    assert (tmp_path / "lib" / "_Unsorted" / "grey.png").exists()
+    assert "imgsort undo 2" in second.output
+
+
+def test_scan_apply_explicit(tmp_path, monkeypatch) -> None:
+    cfg, red, _ = _scan_setup(tmp_path, monkeypatch)
+    result = runner.invoke(app, ["--config", str(cfg), "scan", "--apply"])
+    assert result.exit_code == 0, result.output
+    assert not red.exists()
+
+
+def test_scan_folder_copies_by_default(tmp_path, monkeypatch) -> None:
+    from tests.fakes import make_image
+
+    cfg, _, _ = _scan_setup(tmp_path, monkeypatch)
+    usb = make_image(tmp_path / "usb" / "pic.png", (228, 22, 20))
+    result = runner.invoke(app, ["--config", str(cfg), "scan", str(tmp_path / "usb"), "--apply"])
+    assert result.exit_code == 0, result.output
+    assert "copied to Reds/pic.png" in result.output
+    assert usb.exists()
+    again = runner.invoke(app, ["--config", str(cfg), "-v", "scan", str(tmp_path / "usb"), "--apply"])
+    assert "already copied" in again.output
+    assert not (tmp_path / "lib" / "Reds" / "pic (1).png").exists()
+
+
+def test_move_flag_requires_folder(tmp_path, monkeypatch) -> None:
+    cfg, _, _ = _scan_setup(tmp_path, monkeypatch)
+    result = runner.invoke(app, ["--config", str(cfg), "scan", "--move"])
     assert result.exit_code == 2
-    assert "Phase 2" in result.output
 
 
 def test_scan_without_index_fails(tmp_path, monkeypatch) -> None:
