@@ -283,7 +283,8 @@ def _print_item(
         return
     if op is not None:
         verb = "copied" if item.action == "copy" else "moved"
-        dest = op.destination.relative_to(cfg.library).as_posix()
+        rel = op.destination.relative_to(cfg.library)
+        dest = rel.as_posix() if verbose else f"{rel.parent.as_posix()}/{short_name(rel.name)}"
         rename = "  [dim](renamed: name was taken)[/dim]" if op.renamed else ""
         prefix = "" if r.decision == Decision.AUTO_SORT else f"{_REASON_TEXT[r.reason]} → "
         line = f"→ {prefix}{verb} to {dest}{rename}"
