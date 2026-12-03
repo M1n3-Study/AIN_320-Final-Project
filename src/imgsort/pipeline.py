@@ -20,6 +20,7 @@ from imgsort.actions.mover import FileOpResult, MoveError, copy_file, move_file,
 from imgsort.config import Config
 from imgsort.decision.engine import Decision, DecisionResult, classify
 from imgsort.index.store import IndexData, IndexEntry, IndexStore, relative_key
+from imgsort.ingestion.dedup import DuplicateIndex, DuplicateMatch, fingerprint
 from imgsort.ingestion.filters import image_dimensions, too_small
 from imgsort.model.embedder import Embedder
 from imgsort.sources.scanner import scan_folder
@@ -61,6 +62,7 @@ class ScanReport:
     skipped: dict[Path, str] = field(default_factory=dict)
     errors: dict[Path, str] = field(default_factory=dict)
     missing_folders: list[Path] = field(default_factory=list)
+    duplicates: dict[Path, DuplicateMatch] = field(default_factory=dict)  # left in place
 
     def count(self, decision: Decision) -> int:
         return sum(1 for i in self.items if i.result.decision == decision)
@@ -129,6 +131,7 @@ def run_scan(
     progress: ProgressCallback | None = None,
     on_total: Callable[[int], None] | None = None,
     log: ActivityLog | None = None,
+    duplicates: DuplicateIndex | None = None,
 ) -> ScanReport:
     """Score every image in ``targets`` and decide where it would go (no file changes).
 
@@ -138,6 +141,8 @@ def run_scan(
         on_total: Called once with the number of images to embed.
         log: If given, files in ``copy`` targets that were already copied
             (same path and content) are skipped.
+        duplicates: If given, exact and near duplicates of library images (or
+            of images earlier in this batch) are reported and left in place.
 
     Raises:
         ScanError: If the index is empty or from a different model version.
@@ -173,6 +178,13 @@ def run_scan(
                 if previous is not None:
                     report.skipped[path] = f"already copied to {previous.dest_path}"
                     continue
+            if duplicates is not None:
+                fp = fingerprint(path)
+                match = duplicates.find(fp)
+                if match is not None:
+                    report.duplicates[path] = match
+                    continue
+                duplicates.add(path, fp)  # catch copies of this file later in the batch
             to_embed.append((path, target))
 
     if on_total is not None:
@@ -214,11 +226,21 @@ def apply_scan(
       the index, so the category gains an example without retraining.
     - Uncertain and unknown images go to ``_Unsorted`` (created if missing).
     - Every move/copy is recorded in the activity log, so it can be undone.
+    - Duplicates are logged and left where they are.
     - A failure on one file is recorded in the report; the others continue.
 
     ``on_item(item, op, error)`` is called after each file (for progress output).
     """
     out = ApplyReport(batch_id=batch_id)
+    for path, match in report.duplicates.items():
+        log.record(
+            batch_id,
+            ActionKind.DUPLICATE,
+            path,
+            None,
+            model_version=model_version,
+            note=f"{match.kind} duplicate of {match.existing} (distance {match.distance}); left in place",
+        )
     for item in report.items:
         r = item.result
         is_category = r.decision == Decision.AUTO_SORT and r.category is not None

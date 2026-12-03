@@ -125,3 +125,10 @@ def test_resolve_config_path_priority(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("IMGSORT_CONFIG", "/x/env.yaml")
     assert resolve_config_path() == Path("/x/env.yaml")
     assert resolve_config_path(Path("explicit.yaml")) == Path("explicit.yaml")
+
+
+def test_duplicates_settings(tmp_path: Path) -> None:
+    cfg = config_from_dict({"library": "lib"}, base_dir=tmp_path)
+    assert cfg.duplicates.detect_near is True and cfg.duplicates.near_max_distance == 4
+    with pytest.raises(ConfigError, match="near_max_distance"):
+        config_from_dict({"library": "lib", "duplicates": {"near_max_distance": 99}}, base_dir=tmp_path)

@@ -39,7 +39,24 @@ CREATE TABLE IF NOT EXISTS entries (
     PRIMARY KEY (model_version, path)
 );
 CREATE INDEX IF NOT EXISTS entries_category ON entries (model_version, category);
+CREATE TABLE IF NOT EXISTS file_hashes (   -- model-independent fingerprint cache
+    path     TEXT    PRIMARY KEY,          -- relative to the library, POSIX separators
+    size     INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    sha256   TEXT    NOT NULL,
+    phash    TEXT                          -- 64-bit perceptual hash, hex; NULL if not an image
+);
 """
+
+
+@dataclass(frozen=True)
+class CachedHash:
+    """Fingerprint of a library file, valid while size and mtime are unchanged."""
+
+    size: int
+    mtime_ns: int
+    sha256: str
+    phash: str | None
 
 
 class IndexError_(Exception):
@@ -174,6 +191,25 @@ class IndexStore:
         with self._conn:
             cur = self._conn.execute("DELETE FROM entries WHERE model_version = ?", (model_version,))
         return cur.rowcount
+
+    def put_hashes(self, rows: dict[str, CachedHash]) -> None:
+        """Insert or replace cached fingerprints by relative path."""
+        with self._conn:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO file_hashes (path, size, mtime_ns, sha256, phash) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [(k, h.size, h.mtime_ns, h.sha256, h.phash) for k, h in rows.items()],
+            )
+
+    def remove_hashes(self, paths: Iterable[str]) -> None:
+        with self._conn:
+            self._conn.executemany("DELETE FROM file_hashes WHERE path = ?", [(p,) for p in paths])
+
+    def cached_hashes(self) -> dict[str, CachedHash]:
+        rows = self._conn.execute(
+            "SELECT path, size, mtime_ns, sha256, phash FROM file_hashes"
+        ).fetchall()
+        return {p: CachedHash(int(s), int(m), sha, ph) for p, s, m, sha, ph in rows}
 
     # -- reads -----------------------------------------------------------------
 

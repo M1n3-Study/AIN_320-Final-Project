@@ -92,6 +92,14 @@ class TrainingConfig:
 
 
 @dataclass(frozen=True)
+class DuplicatesConfig:
+    """Duplicate detection (exact by SHA-256, near by perceptual hash)."""
+
+    detect_near: bool = True
+    near_max_distance: int = 4  # max differing bits of the 64-bit perceptual hash
+
+
+@dataclass(frozen=True)
 class SafetyConfig:
     """Safety defaults."""
 
@@ -110,6 +118,7 @@ class Config:
     model: ModelConfig = field(default_factory=ModelConfig)
     decision: DecisionConfig = field(default_factory=DecisionConfig)
     training: TrainingConfig = field(default_factory=TrainingConfig)
+    duplicates: DuplicatesConfig = field(default_factory=DuplicatesConfig)
     safety: SafetyConfig = field(default_factory=SafetyConfig)
 
     @property
@@ -179,6 +188,7 @@ def config_from_dict(raw: Any, base_dir: Path | None = None) -> Config:
         model=_build_section(ModelConfig, raw.get("model"), "model"),
         decision=_build_section(DecisionConfig, raw.get("decision"), "decision"),
         training=_build_section(TrainingConfig, raw.get("training"), "training"),
+        duplicates=_build_section(DuplicatesConfig, raw.get("duplicates"), "duplicates"),
         safety=_build_section(SafetyConfig, raw.get("safety"), "safety"),
     )
     _validate(config)
@@ -300,6 +310,9 @@ def _validate(config: Config) -> None:
     for name in ("lr_head", "lr_backbone"):
         if getattr(t, name) <= 0:
             raise ConfigError(f"training.{name} must be positive")
+
+    if not 0 <= config.duplicates.near_max_distance <= 64:
+        raise ConfigError("duplicates.near_max_distance must be between 0 and 64")
 
     # Hard rule 3: the library folder is never a source.
     seen: set[Path] = set()

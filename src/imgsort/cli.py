@@ -22,6 +22,7 @@ from rich.table import Table
 from imgsort.config import Config, ConfigError, load_config, resolve_config_path
 from imgsort.decision.engine import Decision, Reason
 from imgsort.index.indexer import IndexPlan, update_index
+from imgsort.ingestion.dedup import build_duplicate_index
 from imgsort.index.store import IndexStore, default_index_path
 from imgsort.library import init_project
 from imgsort.model.backbone import BackboneError
@@ -372,6 +373,7 @@ def scan(
                     progress=lambda n: progress.advance(task, n),
                     on_total=lambda total: progress.update(task, total=total),
                     log=log,
+                    duplicates=build_duplicate_index(cfg, store),
                 )
         except ScanError as exc:
             err_console.print(f"[red]Scan failed:[/red] {exc}")
@@ -393,6 +395,12 @@ def scan(
             )
         log.set_meta(FIRST_SCAN_META, "1")
 
+    if not state.quiet:
+        for path, match in report.duplicates.items():
+            where = match.existing.relative_to(cfg.library) if match.existing.is_relative_to(cfg.library) else match.existing
+            console.print(
+                f"[dim]Duplicate ({match.kind}) left in place: {short_name(path.name)} = {where}[/dim]"
+            )
     for path in report.missing_folders:
         err_console.print(f"[yellow]Source folder not found:[/yellow] {path}")
     for path, err in report.errors.items():
@@ -413,6 +421,7 @@ def scan(
     table.add_row(f"[green]{'Would auto-sort' if dry_run else 'Auto-sorted'}[/green]", n_done(Decision.AUTO_SORT))
     table.add_row("[yellow]Uncertain → _Unsorted[/yellow]", n_done(Decision.UNCERTAIN))
     table.add_row("[red]Unknown → _Unsorted[/red]", n_done(Decision.UNKNOWN))
+    table.add_row("Duplicates (left in place)", str(len(report.duplicates)))
     table.add_row("Skipped", str(len(report.skipped)))
     n_errors = len(report.errors) + (len(applied.errors) if applied else 0)
     table.add_row("Errors", str(n_errors))
