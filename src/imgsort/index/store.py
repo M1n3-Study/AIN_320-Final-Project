@@ -192,6 +192,35 @@ class IndexStore:
             cur = self._conn.execute("DELETE FROM entries WHERE model_version = ?", (model_version,))
         return cur.rowcount
 
+    def rename_category(self, old: str, new: str) -> int:
+        """Rename a category in every model version, rewriting paths ``old/x`` → ``new/x``.
+
+        Embeddings stay valid (the files are unchanged), so nothing is re-embedded.
+        Returns the number of entries changed.
+        """
+        prefix, n = old + "/", len(old) + 1
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE entries SET category = ?, path = ? || substr(path, ?) "
+                "WHERE category = ? AND substr(path, 1, ?) = ?",
+                (new, new + "/", n + 1, old, n, prefix),
+            )
+            self._conn.execute(
+                "UPDATE file_hashes SET path = ? || substr(path, ?) WHERE substr(path, 1, ?) = ?",
+                (new + "/", n + 1, n, prefix),
+            )
+        return cur.rowcount
+
+    def move_entry(self, old_path: str, new_path: str, category: str, size: int, mtime_ns: int) -> int:
+        """Re-key one file's entries (all model versions) after it was moved; embedding kept."""
+        with self._conn:
+            self._conn.execute("DELETE FROM entries WHERE path = ?", (new_path,))
+            cur = self._conn.execute(
+                "UPDATE entries SET path = ?, category = ?, size = ?, mtime_ns = ? WHERE path = ?",
+                (new_path, category, size, mtime_ns, old_path),
+            )
+        return cur.rowcount
+
     def put_hashes(self, rows: dict[str, CachedHash]) -> None:
         """Insert or replace cached fingerprints by relative path."""
         with self._conn:

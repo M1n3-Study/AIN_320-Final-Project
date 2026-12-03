@@ -15,6 +15,7 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+import numpy as np
 
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeRemainingColumn
 from rich.table import Table
@@ -37,6 +38,11 @@ from imgsort.pipeline import ScanTarget
 from imgsort.sources.scanner import scan_folder
 from imgsort.sources.watcher import SourceWatcher, run_watch, watch_targets
 from imgsort.status import collect_status
+from imgsort.actions.categories import merge_categories, rename_category
+from imgsort.actions.mover import MoveError
+from imgsort.decision.clustering import propose_groups
+from imgsort.library import create_category, find_category
+from imgsort.review.session import assign, load_review_items, unsorted_images
 
 app = typer.Typer(
     name="imgsort",
@@ -755,3 +761,217 @@ def watch(
     file_log.info("watch stopped: %s", stats)
     file_log.removeHandler(handler)
     handler.close()
+
+
+def _load_review(cfg: Config, state: AppState, embedder: Embedder, store: IndexStore, log: ActivityLog, limit=None):
+    progress = Progress(
+        TextColumn("Reading _Unsorted"), BarColumn(), MofNCompleteColumn(),
+        console=console, disable=state.quiet, transient=True,
+    )
+    with progress:
+        task = progress.add_task("load", total=len(unsorted_images(cfg)) if limit is None else limit)
+        loaded = load_review_items(cfg, embedder, store, log, limit=limit,
+                                   progress=lambda n: progress.advance(task, n))
+    for path, err in loaded.errors.items():
+        err_console.print(f"[yellow]Skipped unreadable file:[/yellow] {path.name} ({err})")
+    return loaded
+
+
+def _new_category_flow(cfg: Config, name: str) -> str | None:
+    """Create a category from a typed name (the typing is the user's confirmation)."""
+    existing = find_category(cfg, name)
+    if existing is not None:
+        return existing
+    try:
+        create_category(cfg, name)
+    except ConfigError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        return None
+    console.print(f"  [green]✓ Created {name.strip()}/[/green]")
+    return name.strip()
+
+
+@app.command()
+def review(
+    ctx: typer.Context,
+    limit: Optional[int] = typer.Option(None, "--limit", min=1, help="Review at most this many images."),
+) -> None:
+    """Go through _Unsorted/: choose a category, create a new one, or skip."""
+    state: AppState = ctx.obj
+    cfg = state.load()
+    _require_library(cfg)
+    if not unsorted_images(cfg):
+        console.print("Nothing to review: _Unsorted/ is empty.")
+        return
+    embedder = _load_embedder(cfg, state.quiet)
+    batch = new_batch_id()
+    done = skipped = 0
+    with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(default_log_path(cfg.library)) as log:
+        loaded = _load_review(cfg, state, embedder, store, log, limit)
+        total = len(loaded.items)
+        for i, item in enumerate(loaded.items, 1):
+            console.print(f"\n[bold]\\[{i}/{total}][/bold] {short_name(item.path.name)}")
+            if item.came_from is not None:
+                why = _REASON_TEXT.get(Reason(item.logged_reason), "") if item.logged_reason in Reason._value2member_map_ else ""
+                console.print(f"  [dim]from {item.came_from.parent}{' · ' + why if why else ''}[/dim]")
+            for n, s in enumerate(item.suggestions, 1):
+                console.print(f"  {n}. {s.category:<16} {s.score:.3f}")
+            console.print("  [dim]\\[1-3] choose  [n] new category  [s] skip  [o] open image  [q] quit  (or type a category name)[/dim]")
+            while True:
+                answer = typer.prompt(">", default="s", show_default=False).strip()
+                low = answer.lower()
+                target = None
+                if low == "q":
+                    break
+                if low in ("s", ""):
+                    skipped += 1
+                    break
+                if low == "o":
+                    typer.launch(str(item.path))
+                    continue
+                if low == "n":
+                    name = typer.prompt("  New category name").strip()
+                    target = _new_category_flow(cfg, name)
+                    if target is None:
+                        continue
+                elif low.isdigit() and 1 <= int(low) <= len(item.suggestions):
+                    target = item.suggestions[int(low) - 1].category
+                else:
+                    target = find_category(cfg, answer)
+                    if target is None:
+                        err_console.print(f"  [yellow]No category '{answer}'. Use [n] to create it.[/yellow]")
+                        continue
+                try:
+                    op = assign(cfg, item, target, store, log, embedder.model_version, batch)
+                except (ConfigError, MoveError, OSError) as exc:
+                    err_console.print(f"  [red]Not moved:[/red] {exc}")
+                    break
+                console.print(f"  [green]✓ Moved to {target}/{short_name(op.destination.name)}[/green]")
+                done += 1
+                break
+            if low == "q":
+                break
+    console.print(f"\nReviewed: {done} moved, {skipped} skipped. Undo with [bold]imgsort undo {done}[/bold]." if done else f"\nReviewed: 0 moved, {skipped} skipped.")
+
+
+@app.command()
+def cluster(ctx: typer.Context) -> None:
+    """Group similar images in _Unsorted/ and propose them as new categories."""
+    state: AppState = ctx.obj
+    cfg = state.load()
+    _require_library(cfg)
+    if len(unsorted_images(cfg)) < 2:
+        console.print("Not enough images in _Unsorted/ to group.")
+        return
+    embedder = _load_embedder(cfg, state.quiet)
+    batch = new_batch_id()
+    with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(default_log_path(cfg.library)) as log:
+        loaded = _load_review(cfg, state, embedder, store, log)
+        items = loaded.items
+        vectors = np.stack([it.embedding for it in items]) if items else np.zeros((0, 1), np.float32)
+        groups = propose_groups(
+            vectors, cfg.clustering.max_distance, cfg.clustering.min_group_size,
+            store.load(embedder.model_version),
+        )
+        if not groups:
+            console.print(
+                f"No groups of {cfg.clustering.min_group_size}+ similar images found in _Unsorted/ "
+                f"({len(items)} images). Use [bold]imgsort review[/bold] to sort them one by one."
+            )
+            return
+        console.print(f"Found {len(groups)} possible new categories in _Unsorted/:")
+        for gi, g in enumerate(groups, 1):
+            names = ", ".join(short_name(items[m].path.name, 28) for m in g.members[:3])
+            more = ", ..." if len(g) > 3 else ""
+            console.print(f"  Group {gi}: {len(g)} images, similarity {g.cohesion:.2f} ({names}{more})")
+        moved_total = 0
+        for gi, g in enumerate(groups, 1):
+            members = [items[m] for m in g.members]
+            console.print(f"\n[bold]Group {gi}[/bold]: {len(g)} images")
+            for it in members:
+                console.print(f"  · {short_name(it.path.name)}")
+            if g.closest_category is not None:
+                console.print(f"  [dim]closest existing category: {g.closest_category} ({g.closest_score:.2f})[/dim]")
+            while True:
+                name = typer.prompt(
+                    f"Name group {gi} (Enter = skip, o = open images)", default="", show_default=False
+                ).strip()
+                if name.lower() == "o":
+                    for it in members:
+                        typer.launch(str(it.path))
+                    continue
+                break
+            if not name:
+                continue
+            existing = find_category(cfg, name)
+            if existing is not None:
+                if not typer.confirm(f"  Add these {len(g)} images to the existing category '{existing}'?", default=True):
+                    continue
+                target = existing
+            else:
+                target = _new_category_flow(cfg, name)
+                if target is None:
+                    continue
+            moved = 0
+            for it in members:
+                try:
+                    assign(cfg, it, target, store, log, embedder.model_version, batch, note="cluster")
+                    moved += 1
+                except (ConfigError, MoveError, OSError) as exc:
+                    err_console.print(f"  [red]Not moved:[/red] {it.path.name}: {exc}")
+            moved_total += moved
+            console.print(f"  [green]✓ {target}/ now has {moved} more images[/green]")
+    if moved_total:
+        console.print(f"\nMoved {moved_total} images. Undo with [bold]imgsort undo {moved_total}[/bold].")
+
+
+category_app = typer.Typer(help="Rename or merge categories.", no_args_is_help=True)
+app.add_typer(category_app, name="category")
+
+
+@category_app.command("rename")
+def category_rename(
+    ctx: typer.Context,
+    old: str = typer.Argument(..., help="Current category name."),
+    new: str = typer.Argument(..., help="New category name."),
+) -> None:
+    """Rename a category folder (never overwrites; undoable)."""
+    state: AppState = ctx.obj
+    cfg = state.load()
+    _require_library(cfg)
+    with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(default_log_path(cfg.library)) as log:
+        try:
+            dst = rename_category(cfg, old, new, store, log, new_batch_id())
+        except ConfigError as exc:
+            err_console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(code=2) from exc
+    console.print(f"[green]✓[/green] Renamed {old} → {dst.name}. Undo with [bold]imgsort undo[/bold].")
+
+
+@category_app.command("merge")
+def category_merge(
+    ctx: typer.Context,
+    source: str = typer.Argument(..., help="Category to empty."),
+    target: str = typer.Argument(..., help="Category that receives the images."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Do not ask for confirmation."),
+) -> None:
+    """Move all images of SOURCE into TARGET (each move undoable)."""
+    state: AppState = ctx.obj
+    cfg = state.load()
+    _require_library(cfg)
+    if not yes and not typer.confirm(f"Move all images from '{source}' into '{target}'?", default=False):
+        raise typer.Exit(code=1)
+    with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(default_log_path(cfg.library)) as log:
+        try:
+            report = merge_categories(cfg, source, target, store, log, new_batch_id())
+        except ConfigError as exc:
+            err_console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(code=2) from exc
+    for path, err in report.errors.items():
+        err_console.print(f"[red]Not moved:[/red] {path.name}: {err}")
+    note = f" and removed the empty {source}/ folder" if report.removed_folder else ""
+    console.print(f"[green]✓[/green] Moved {len(report.moved)} images into {target}/{note}.")
+    if report.moved:
+        console.print(f"Undo with [bold]imgsort undo {len(report.moved)}[/bold].")
+    if report.errors:
+        raise typer.Exit(code=1)

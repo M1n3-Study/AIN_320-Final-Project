@@ -10,6 +10,8 @@
 - If the file is no longer where imgsort put it, nothing is restored and the
   action is marked as undone with a note, so it does not block later undos.
 - Index entries for the library file are removed in every model version.
+- A category **rename** is reversed by renaming the folder back (refused if
+  the old name exists again); index entries are re-keyed, not re-embedded.
 """
 
 from __future__ import annotations
@@ -62,9 +64,26 @@ def _drop_from_index(store: IndexStore, path: Path, library: Path) -> None:
         store.remove(version, [key])
 
 
+def _category_of(path: Path, config: Config) -> str | None:
+    """The category folder ``path`` is directly inside, or None (source folder, _Unsorted, ...)."""
+    parent = path.parent
+    if parent.parent != config.library or parent.name.startswith(".") or parent.name == config.unsorted_folder:
+        return None
+    return parent.name
+
+
 def undo_action(action: Action, config: Config, log: ActivityLog, store: IndexStore) -> UndoItem:
     """Reverse one action and record the result in the log."""
     dest = action.dest_path
+    if action.kind == ActionKind.RENAME and dest is not None:
+        from imgsort.actions.categories import undo_rename
+
+        error = undo_rename(config, action.source_path, dest, store)
+        if error is not None:
+            return UndoItem(action, UndoStatus.FAILED, note=error)
+        log.mark_undone(action.id, f"renamed back to {action.source_path.name}")
+        return UndoItem(action, UndoStatus.RESTORED, restored_to=action.source_path,
+                        note=f"renamed back to {action.source_path.name}")
     if action.kind not in (ActionKind.MOVE, ActionKind.COPY) or dest is None:
         return UndoItem(action, UndoStatus.FAILED, note="not an undoable action")
 
@@ -95,7 +114,16 @@ def undo_action(action: Action, config: Config, log: ActivityLog, store: IndexSt
         op = move_file(dest, original.parent, name=original.name, create_dir=True)
     except (MoveError, OSError) as exc:
         return UndoItem(action, UndoStatus.FAILED, note=str(exc))
-    _drop_from_index(store, dest, config.library)
+    back_in = _category_of(op.destination, config)
+    if back_in is not None:
+        # e.g. undoing a merge: the file returns to a category, so keep it indexed there.
+        st = op.destination.stat()
+        store.move_entry(
+            relative_key(dest, config.library), relative_key(op.destination, config.library),
+            back_in, st.st_size, st.st_mtime_ns,
+        )
+    else:
+        _drop_from_index(store, dest, config.library)
     note = f"restored to {op.destination}"
     if op.renamed:
         note += " (original name was taken)"

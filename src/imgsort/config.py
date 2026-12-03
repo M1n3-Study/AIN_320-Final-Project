@@ -100,6 +100,14 @@ class DuplicatesConfig:
 
 
 @dataclass(frozen=True)
+class ClusteringConfig:
+    """Grouping of _Unsorted images into proposed new categories (``imgsort cluster``)."""
+
+    max_distance: float = 0.7  # cosine distance (1 - similarity) below which groups are joined
+    min_group_size: int = 3  # smaller groups are not proposed
+
+
+@dataclass(frozen=True)
 class WatchConfig:
     """Continuous sorting (``imgsort watch``)."""
 
@@ -128,6 +136,7 @@ class Config:
     training: TrainingConfig = field(default_factory=TrainingConfig)
     duplicates: DuplicatesConfig = field(default_factory=DuplicatesConfig)
     watch: WatchConfig = field(default_factory=WatchConfig)
+    clustering: ClusteringConfig = field(default_factory=ClusteringConfig)
     safety: SafetyConfig = field(default_factory=SafetyConfig)
 
     @property
@@ -199,6 +208,7 @@ def config_from_dict(raw: Any, base_dir: Path | None = None) -> Config:
         training=_build_section(TrainingConfig, raw.get("training"), "training"),
         duplicates=_build_section(DuplicatesConfig, raw.get("duplicates"), "duplicates"),
         watch=_build_section(WatchConfig, raw.get("watch"), "watch"),
+        clustering=_build_section(ClusteringConfig, raw.get("clustering"), "clustering"),
         safety=_build_section(SafetyConfig, raw.get("safety"), "safety"),
     )
     _validate(config)
@@ -321,6 +331,10 @@ def _validate(config: Config) -> None:
         if getattr(t, name) <= 0:
             raise ConfigError(f"training.{name} must be positive")
 
+    if not 0.0 < config.clustering.max_distance <= 2.0:
+        raise ConfigError("clustering.max_distance must be between 0 and 2")
+    if config.clustering.min_group_size < 2:
+        raise ConfigError("clustering.min_group_size must be at least 2")
     if config.watch.settle_seconds < 0:
         raise ConfigError("watch.settle_seconds must not be negative")
     if config.watch.poll_interval <= 0:

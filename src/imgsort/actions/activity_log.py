@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS actions (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     batch_id      TEXT    NOT NULL,
     time          REAL    NOT NULL,
-    kind          TEXT    NOT NULL,   -- move | copy | duplicate
+    kind          TEXT    NOT NULL,   -- move | copy | duplicate | rename
     source_path   TEXT    NOT NULL,   -- absolute
     dest_path     TEXT,               -- absolute; NULL when nothing was written
     decision      TEXT,               -- auto_sort | uncertain | unknown | user
@@ -59,9 +59,10 @@ class ActionKind(str, Enum):
     MOVE = "move"
     COPY = "copy"
     DUPLICATE = "duplicate"  # left in place: duplicate of a library image (nothing written)
+    RENAME = "rename"  # category folder renamed (source_path = old folder, dest_path = new)
 
 
-UNDOABLE_KINDS = (ActionKind.MOVE.value, ActionKind.COPY.value)
+UNDOABLE_KINDS = (ActionKind.MOVE.value, ActionKind.COPY.value, ActionKind.RENAME.value)
 
 
 @dataclass(frozen=True)
@@ -199,15 +200,25 @@ class ActivityLog:
         return None if row is None else _to_action(row)
 
     def last_undoable(self, n: int) -> list[Action]:
-        """The ``n`` most recent move/copy actions that are not undone, newest first."""
+        """The ``n`` most recent move/copy/rename actions that are not undone, newest first."""
         if n < 1:
             return []
+        marks = ", ".join("?" for _ in UNDOABLE_KINDS)
         rows = self._conn.execute(
-            f"SELECT {_COLUMNS} FROM actions WHERE undone_at IS NULL AND kind IN (?, ?) "
+            f"SELECT {_COLUMNS} FROM actions WHERE undone_at IS NULL AND kind IN ({marks}) "
             "ORDER BY id DESC LIMIT ?",
             (*UNDOABLE_KINDS, n),
         ).fetchall()
         return [_to_action(r) for r in rows]
+
+    def last_placed_at(self, dest_path: Path) -> Action | None:
+        """The most recent not-undone move/copy that put a file at ``dest_path``."""
+        row = self._conn.execute(
+            f"SELECT {_COLUMNS} FROM actions WHERE dest_path = ? AND kind IN (?, ?) "
+            "AND undone_at IS NULL ORDER BY id DESC LIMIT 1",
+            (str(dest_path), ActionKind.MOVE.value, ActionKind.COPY.value),
+        ).fetchone()
+        return None if row is None else _to_action(row)
 
     def recent(self, n: int = 20) -> list[Action]:
         """The ``n`` most recent actions of any kind, newest first."""

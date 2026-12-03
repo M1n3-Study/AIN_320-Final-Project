@@ -197,6 +197,72 @@ def test_watch_without_watch_folders_fails(tmp_path, monkeypatch) -> None:
     assert "No folders to watch" in result.output
 
 
+def _review_setup(tmp_path, monkeypatch):
+    from imgsort import cli
+    from tests.fakes import FakeEmbedder, make_image
+
+    monkeypatch.setattr(cli, "make_embedder", lambda cfg: FakeEmbedder())
+    monkeypatch.chdir(tmp_path)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("library: lib\nclustering: {max_distance: 0.01, min_group_size: 2}\n", encoding="utf-8")
+    for i in range(3):
+        make_image(tmp_path / "lib" / "Reds" / f"{i}.png", (230 - 10 * i, 20, 20))
+    make_image(tmp_path / "lib" / "_Unsorted" / "a.png", (225, 25, 20))
+    make_image(tmp_path / "lib" / "_Unsorted" / "b.png", (20, 20, 230))
+    make_image(tmp_path / "lib" / "_Unsorted" / "c.png", (22, 22, 228))
+    assert runner.invoke(app, ["--config", str(cfg), "index"]).exit_code == 0
+    return cfg
+
+
+def test_review_choose_new_and_skip(tmp_path, monkeypatch) -> None:
+    cfg = _review_setup(tmp_path, monkeypatch)
+    # a.png -> suggestion 1 (Reds); b.png -> new category Blues; c.png -> skip
+    result = runner.invoke(app, ["--config", str(cfg), "review"], input="1\nn\nBlues\ns\n")
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "lib" / "Reds" / "a.png").exists()
+    assert (tmp_path / "lib" / "Blues" / "b.png").exists()
+    assert (tmp_path / "lib" / "_Unsorted" / "c.png").exists()
+    assert "Created Blues/" in result.output and "2 moved, 1 skipped" in result.output
+
+
+def test_review_typed_name_and_quit(tmp_path, monkeypatch) -> None:
+    cfg = _review_setup(tmp_path, monkeypatch)
+    result = runner.invoke(app, ["--config", str(cfg), "review"], input="nope\nreds\nq\n")
+    assert result.exit_code == 0, result.output
+    assert "No category 'nope'" in result.output
+    assert (tmp_path / "lib" / "Reds" / "a.png").exists()
+    assert (tmp_path / "lib" / "_Unsorted" / "b.png").exists()
+
+
+def test_cluster_names_a_group(tmp_path, monkeypatch) -> None:
+    cfg = _review_setup(tmp_path, monkeypatch)
+    import yaml
+
+    raw = yaml.safe_load(cfg.read_text())
+    raw["clustering"]["max_distance"] = 0.05
+    cfg.write_text(yaml.safe_dump(raw))
+    result = runner.invoke(app, ["--config", str(cfg), "cluster"], input="Blues\n\n")
+    assert result.exit_code == 0, result.output
+    assert "Found" in result.output
+    assert sorted(p.name for p in (tmp_path / "lib" / "Blues").iterdir()) == ["b.png", "c.png"]
+    assert "imgsort undo 2" in result.output
+
+
+def test_category_rename_and_merge_commands(tmp_path, monkeypatch) -> None:
+    cfg = _review_setup(tmp_path, monkeypatch)
+    base = ["--config", str(cfg), "category"]
+    r = runner.invoke(app, base + ["rename", "Reds", "Red"])
+    assert r.exit_code == 0, r.output
+    assert (tmp_path / "lib" / "Red").is_dir()
+    (tmp_path / "lib" / "Crimson").mkdir()
+    assert runner.invoke(app, base + ["merge", "Red", "Crimson"], input="n\n").exit_code == 1
+    assert (tmp_path / "lib" / "Red").is_dir()  # declined: nothing moved
+    m = runner.invoke(app, base + ["merge", "Red", "Crimson", "--yes"])
+    assert m.exit_code == 0, m.output
+    assert not (tmp_path / "lib" / "Red").exists()
+    assert len(list((tmp_path / "lib" / "Crimson").iterdir())) == 3
+
+
 def test_move_flag_requires_folder(tmp_path, monkeypatch) -> None:
     cfg, _, _ = _scan_setup(tmp_path, monkeypatch)
     result = runner.invoke(app, ["--config", str(cfg), "scan", "--move"])

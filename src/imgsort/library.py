@@ -163,3 +163,60 @@ __all__ = [
     "new_config_dict",
     "write_new_config",
 ]
+
+
+# --- category management (Architecture.md section 5.2–5.4) -----------------------
+
+_FORBIDDEN_CHARS = set('/\\:*?"<>|')
+_WINDOWS_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+
+
+def validate_category_name(name: str, config: Config) -> str:
+    """Return the cleaned name, or raise :class:`ConfigError` if it is not a valid folder name.
+
+    Names must work on Windows, macOS and Linux, must not be hidden, and must
+    not be the ``_Unsorted`` folder.
+    """
+    clean = name.strip()
+    if not clean:
+        raise ConfigError("Category name is empty")
+    if clean.startswith("."):
+        raise ConfigError("Category names cannot start with '.'")
+    if any(c in _FORBIDDEN_CHARS or ord(c) < 32 for c in clean):
+        raise ConfigError('Category names cannot contain / \\ : * ? " < > |')
+    if clean.endswith((" ", ".")):
+        raise ConfigError("Category names cannot end with a space or '.'")
+    if clean.lower() == config.unsorted_folder.lower():
+        raise ConfigError(f"'{config.unsorted_folder}' is reserved")
+    if clean.split(".")[0].lower() in _WINDOWS_RESERVED:
+        raise ConfigError(f"'{clean}' is a reserved name on Windows")
+    if len(clean) > 100:
+        raise ConfigError("Category name is too long (max 100 characters)")
+    return clean
+
+
+def find_category(config: Config, name: str) -> str | None:
+    """The existing category whose name matches ``name`` ignoring case, if any."""
+    wanted = name.strip().lower()
+    for cat in list_categories(config):
+        if cat.name.lower() == wanted:
+            return cat.name
+    return None
+
+
+def create_category(config: Config, name: str) -> Path:
+    """Create a new, empty category folder. Call only after the user confirmed (rule 7).
+
+    Raises:
+        ConfigError: Invalid name, or a category with that name (any case) exists.
+    """
+    clean = validate_category_name(name, config)
+    existing = find_category(config, clean)
+    if existing is not None:
+        raise ConfigError(f"Category '{existing}' already exists")
+    path = config.library / clean
+    try:
+        path.mkdir()
+    except FileExistsError as exc:
+        raise ConfigError(f"'{clean}' already exists in the library") from exc
+    return path
