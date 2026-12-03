@@ -31,6 +31,7 @@ from imgsort.actions.activity_log import ActivityLog, default_log_path, new_batc
 from imgsort.actions.mover import FileOpResult
 from imgsort.actions.undo import UndoStatus, plan_undo, undo_last
 from imgsort.pipeline import ScanError, ScanItem, apply_scan, run_scan, scan_targets
+from imgsort.sources.registry import add_source, list_sources, remove_source, set_enabled
 from imgsort.status import collect_status
 
 app = typer.Typer(
@@ -560,3 +561,83 @@ def undo(
     console.print(f"\nUndid {done} of {len(report.items)} actions.")
     if report.count(UndoStatus.FAILED):
         raise typer.Exit(code=1)
+
+
+sources_app = typer.Typer(help="Manage source folders (stored in config.yaml).", no_args_is_help=True)
+app.add_typer(sources_app, name="sources")
+
+
+def _registry_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except ConfigError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+
+@sources_app.command("list")
+def sources_list(ctx: typer.Context) -> None:
+    """List source folders."""
+    state: AppState = ctx.obj
+    sources = _registry_call(list_sources, state.config_path)
+    if not sources:
+        console.print("No sources configured. Add one with [bold]imgsort sources add PATH[/bold].")
+        return
+    table = Table(show_edge=False)
+    table.add_column("Folder", overflow="fold")
+    for col in ("Mode", "Action", "Recursive", "Enabled", "Exists"):
+        table.add_column(col)
+    for s in sources:
+        table.add_row(
+            str(s.path),
+            s.mode,
+            s.action,
+            "yes" if s.recursive else "no",
+            "yes" if s.enabled else "[dim]no[/dim]",
+            "yes" if s.path.is_dir() else "[red]no[/red]",
+        )
+    console.print(table)
+
+
+@sources_app.command("add")
+def sources_add(
+    ctx: typer.Context,
+    path: str = typer.Argument(..., help="Folder to sort images from."),
+    mode: str = typer.Option("watch", "--mode", help="watch (continuous) or scan (on demand)."),
+    action: str = typer.Option("move", "--action", help="move, or copy (when another app expects the file to stay)."),
+    recursive: bool = typer.Option(False, "--recursive", help="Include sub-folders."),
+    disabled: bool = typer.Option(False, "--disabled", help="Add but keep disabled."),
+) -> None:
+    """Add a source folder."""
+    state: AppState = ctx.obj
+    src = _registry_call(
+        add_source, state.config_path, path, mode=mode, recursive=recursive, action=action, enabled=not disabled
+    )
+    console.print(f"[green]✓[/green] Added source {src.path} ({src.mode}, {src.action})")
+    if not src.path.is_dir():
+        console.print("[yellow]Note: this folder does not exist yet.[/yellow]")
+    console.print(f"[dim]Previous config saved as {state.config_path.name}.bak[/dim]")
+
+
+@sources_app.command("remove")
+def sources_remove(ctx: typer.Context, path: str = typer.Argument(..., help="Source folder to remove.")) -> None:
+    """Remove a source folder (its files are not touched)."""
+    state: AppState = ctx.obj
+    removed = _registry_call(remove_source, state.config_path, path)
+    console.print(f"[green]✓[/green] Removed source {removed}")
+
+
+@sources_app.command("enable")
+def sources_enable(ctx: typer.Context, path: str = typer.Argument(...)) -> None:
+    """Enable a source folder."""
+    state: AppState = ctx.obj
+    src = _registry_call(set_enabled, state.config_path, path, True)
+    console.print(f"[green]✓[/green] Enabled {src.path}")
+
+
+@sources_app.command("disable")
+def sources_disable(ctx: typer.Context, path: str = typer.Argument(...)) -> None:
+    """Temporarily disable a source folder."""
+    state: AppState = ctx.obj
+    src = _registry_call(set_enabled, state.config_path, path, False)
+    console.print(f"[green]✓[/green] Disabled {src.path}")

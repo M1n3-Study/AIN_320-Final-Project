@@ -169,6 +169,23 @@ def test_scan_then_undo_restores_everything(tmp_path, monkeypatch) -> None:
     assert "Nothing to undo" in runner.invoke(app, ["--config", str(cfg), "undo"]).output
 
 
+def test_sources_commands(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("library: lib\n", encoding="utf-8")
+    base = ["--config", str(cfg), "sources"]
+    r = runner.invoke(app, base + ["add", "Pics", "--action", "copy", "--recursive"])
+    assert r.exit_code == 0, r.output
+    assert "Added source" in r.output and "does not exist yet" in r.output
+    listing = runner.invoke(app, base + ["list"])
+    assert "Pics" in listing.output and "copy" in listing.output
+    assert runner.invoke(app, base + ["disable", "Pics"]).exit_code == 0
+    assert runner.invoke(app, base + ["remove", "Pics"]).exit_code == 0
+    assert "No sources" in runner.invoke(app, base + ["list"]).output
+    bad = runner.invoke(app, base + ["add", "lib"])
+    assert bad.exit_code == 2 and "library can never be a source" in bad.output
+
+
 def test_move_flag_requires_folder(tmp_path, monkeypatch) -> None:
     cfg, _, _ = _scan_setup(tmp_path, monkeypatch)
     result = runner.invoke(app, ["--config", str(cfg), "scan", "--move"])
