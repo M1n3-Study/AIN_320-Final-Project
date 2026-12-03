@@ -73,8 +73,9 @@ class DecisionConfig:
     high_threshold: float = 0.75
     low_threshold: float = 0.55
     min_margin: float = 0.05
-    fusion_weight: float = 1.0
+    fusion_weight: float = 1.0  # Level 0 only; a trained model carries its own tuned weight
     min_category_size: int = 3
+    min_probability: float = 0.5  # Level 1+: classifier must be at least this sure to auto-sort
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,10 @@ class TrainingConfig:
     lr_head: float = 1.0e-3
     lr_backbone: float = 1.0e-4
     num_workers: int = 4
+    min_images_per_category: int = 10  # smaller categories are not trained (similarity only)
+    correction_weight: float = 2.0  # sample weight of images the user sorted (review, cluster)
+    val_fraction: float = 0.15
+    test_fraction: float = 0.15
 
 
 @dataclass(frozen=True)
@@ -128,6 +133,8 @@ class Config:
     """The complete, validated application configuration."""
 
     library: Path
+    models_dir: Path = Path("models")
+    test_set: Path = Path("data/test_set")
     unsorted_folder: str = "_Unsorted"
     sources: tuple[SourceConfig, ...] = ()
     exclude: ExcludeConfig = field(default_factory=ExcludeConfig)
@@ -198,8 +205,13 @@ def config_from_dict(raw: Any, base_dir: Path | None = None) -> Config:
         raise ConfigError("'sources' must be a list")
     sources = tuple(_build_source(s, base, i) for i, s in enumerate(sources_raw))
 
+    models_dir = _resolve_path(raw.get("models_dir", "models"), base, "models_dir")
+    test_set = _resolve_path(raw.get("test_set", "data/test_set"), base, "test_set")
+
     config = Config(
         library=library,
+        models_dir=models_dir,
+        test_set=test_set,
         unsorted_folder=unsorted_folder,
         sources=sources,
         exclude=_build_section(ExcludeConfig, raw.get("exclude"), "exclude"),
@@ -331,6 +343,16 @@ def _validate(config: Config) -> None:
         if getattr(t, name) <= 0:
             raise ConfigError(f"training.{name} must be positive")
 
+    if not 0.0 <= d.min_probability <= 1.0:
+        raise ConfigError("decision.min_probability must be between 0 and 1")
+    if t.min_images_per_category < 3:
+        raise ConfigError("training.min_images_per_category must be at least 3")
+    if t.correction_weight <= 0:
+        raise ConfigError("training.correction_weight must be positive")
+    if not (0 < t.val_fraction < 1 and 0 < t.test_fraction < 1 and t.val_fraction + t.test_fraction < 0.9):
+        raise ConfigError("training.val_fraction and test_fraction must be in (0, 1) and sum below 0.9")
+    if _is_within(config.models_dir, config.library):
+        raise ConfigError("models_dir must not be inside the library")
     if not 0.0 < config.clustering.max_distance <= 2.0:
         raise ConfigError("clustering.max_distance must be between 0 and 2")
     if config.clustering.min_group_size < 2:

@@ -38,6 +38,12 @@ from imgsort.pipeline import ScanTarget
 from imgsort.sources.scanner import scan_folder
 from imgsort.sources.watcher import SourceWatcher, run_watch, watch_targets
 from imgsort.status import collect_status
+from imgsort.model.classifier import HeadError
+from imgsort.training.registry import ModelRegistry
+from imgsort.model.backbone import model_version_for
+from imgsort.training.dataset import build_dataset, without
+from imgsort.training.evaluate import EvalResult, evaluate as evaluate_decisions, evaluate_unknown, external_test_set
+from imgsort.training.trainer import TrainError, train_level1
 from imgsort.actions.categories import merge_categories, rename_category
 from imgsort.actions.mover import MoveError
 from imgsort.decision.clustering import propose_groups
@@ -85,6 +91,32 @@ def _load_embedder(config: Config, quiet: bool) -> Embedder:
     except BackboneError as exc:
         err_console.print(f"[red]Model error:[/red] {exc}")
         raise typer.Exit(code=2) from exc
+
+
+def current_model_version(config: Config) -> str:
+    """Model version of the configured backbone, without loading it (tests replace this)."""
+    return model_version_for(config.model.backbone, config.model.image_size)
+
+
+def _active_model(config: Config, embedder: Embedder, quiet: bool):
+    """(head, fusion_weight) of the active trained model for this backbone, or (None, None)."""
+    registry = ModelRegistry(config.models_dir)
+    try:
+        found = registry.active_head(embedder.model_version)
+    except HeadError as exc:
+        err_console.print(f"[yellow]Ignoring trained model:[/yellow] {exc}")
+        return None, None
+    if found is None:
+        if registry.active is not None and not quiet:
+            console.print(
+                f"[yellow]Trained model {registry.active.id} is for another backbone; "
+                "using similarity only. Run imgsort train.[/yellow]"
+            )
+        return None, None
+    head, rec = found
+    if not quiet:
+        console.print(f"[dim]Using trained model {rec.id} (Level {rec.level}, w = {rec.fusion_weight:.1f})[/dim]")
+    return head, rec.fusion_weight
 
 
 def _require_library(config: Config) -> None:
@@ -261,6 +293,7 @@ _REASON_TEXT = {
     Reason.SMALL_MARGIN: "uncertain: top categories too close",
     Reason.CATEGORY_TOO_SMALL: "uncertain: category has too few images",
     Reason.EMPTY_INDEX: "no categories",
+    Reason.CLASSIFIER_UNSURE: "uncertain: classifier not sure",
 }
 
 
@@ -343,6 +376,7 @@ def scan(
         raise typer.Exit(code=2)
 
     embedder = _load_embedder(cfg, state.quiet)
+    head, fusion_weight = _active_model(cfg, embedder, state.quiet)
     with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(
         default_log_path(cfg.library)
     ) as log:
@@ -386,6 +420,8 @@ def scan(
                     on_total=lambda total: progress.update(task, total=total),
                     log=log,
                     duplicates=build_duplicate_index(cfg, store),
+                    head=head,
+                    fusion_weight=fusion_weight,
                 )
         except ScanError as exc:
             err_console.print(f"[red]Scan failed:[/red] {exc}")
@@ -455,15 +491,20 @@ def status(ctx: typer.Context) -> None:
     """Show categories, image counts, model version, index state and sources."""
     state: AppState = ctx.obj
     cfg = state.load()
-    st = collect_status(cfg, state.config_path)
+    st = collect_status(cfg, state.config_path, current_model_version(cfg))
 
     console.print(f"[bold]Config[/bold]   {st.config_path}")
     lib_note = "" if st.library_exists else "  [red](missing: run imgsort init)[/red]"
     console.print(f"[bold]Library[/bold]  {st.library}{lib_note}")
-    console.print(
-        f"[bold]Model[/bold]    {st.model_version} on {st.device} · "
-        f"Level {st.training_level} (similarity only, no trained model)"
+    level_text = (
+        f"Level {st.training_level} (trained model {st.active_model})"
+        if st.active_model else "Level 0 (similarity only, no trained model)"
     )
+    console.print(f"[bold]Model[/bold]    {st.model_version} on {st.device} · {level_text}")
+    if st.model_note:
+        console.print(f"         [yellow]{st.model_note}[/yellow]")
+    for why in st.retrain_reasons:
+        console.print(f"         [cyan]Retraining suggested:[/cyan] {why}. Run [bold]imgsort train[/bold].")
     d = cfg.decision
     console.print(
         f"[bold]Decision[/bold] {d.scoring}, auto-sort ≥ {d.high_threshold}, "
@@ -682,6 +723,7 @@ def watch(
         raise typer.Exit(code=2)
 
     embedder = _load_embedder(cfg, state.quiet)
+    head, fusion_weight = _active_model(cfg, embedder, state.quiet)
     log_file = default_log_path(cfg.library).with_name("watch.log")
     file_log = logging.getLogger("imgsort.watch")
     file_log.setLevel(logging.INFO)
@@ -747,6 +789,7 @@ def watch(
             stats = run_watch(
                 cfg, embedder, store, log, queue,
                 dry_run=dry_run, should_stop=lambda: stop["requested"], on_batch=on_batch,
+                head=head, fusion_weight=fusion_weight,
             )
         finally:
             watcher.stop()
@@ -975,3 +1018,196 @@ def category_merge(
         console.print(f"Undo with [bold]imgsort undo {len(report.moved)}[/bold].")
     if report.errors:
         raise typer.Exit(code=1)
+
+
+def _eval_row(table: Table, name: str, r: EvalResult) -> None:
+    table.add_row(
+        name, str(r.n), f"{r.accuracy:.1%}", str(r.auto_correct),
+        f"[red]{r.auto_wrong}[/red]" if r.auto_wrong else "0", str(r.to_unsorted),
+    )
+
+
+def _eval_table(title: str) -> Table:
+    table = Table(title=title, show_edge=False)
+    for col, just in (("Model", "left"), ("Images", "right"), ("Top-1 acc.", "right"),
+                      ("Auto ✓", "right"), ("Auto ✗", "right"), ("→ _Unsorted", "right")):
+        table.add_column(col, justify=just)
+    return table
+
+
+def _print_confusion(r: EvalResult) -> None:
+    if not r.labels:
+        return
+    table = Table(title="Confusion matrix (rows: true, columns: predicted)", show_edge=False)
+    table.add_column("")
+    for lab in r.labels:
+        table.add_column(lab[:10], justify="right")
+    for i, lab in enumerate(r.labels):
+        table.add_row(lab[:16], *[f"[bold]{v}[/bold]" if i == j and v else str(v) for j, v in enumerate(r.confusion[i])])
+    console.print(table)
+
+
+@app.command()
+def train(
+    ctx: typer.Context,
+    level: int = typer.Option(1, "--level", min=1, max=2, help="1: classification head on cached embeddings."),
+    force: bool = typer.Option(False, "--force", help="Promote the new model even if it is not better."),
+) -> None:
+    """Train a model on the library and promote it if it beats the current one."""
+    state: AppState = ctx.obj
+    cfg = state.load()
+    _require_library(cfg)
+    if level == 2:
+        err_console.print("[yellow]Level 2 (fine-tuning) arrives in Phase 5.[/yellow]")
+        raise typer.Exit(code=2)
+    version = current_model_version(cfg)
+    registry = ModelRegistry(cfg.models_dir)
+    with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(default_log_path(cfg.library)) as log:
+        index_data = store.load(version)
+        if len(index_data) == 0:
+            err_console.print("[red]The index is empty for the current model.[/red] Run [bold]imgsort index[/bold] first.")
+            raise typer.Exit(code=2)
+        try:
+            with console.status("Training Level 1 head...", spinner="dots") if not state.quiet else nullcontext():
+                result = train_level1(cfg, index_data, registry, log, force=force)
+        except TrainError as exc:
+            err_console.print(f"[red]Cannot train:[/red] {exc}")
+            raise typer.Exit(code=2) from exc
+
+    ds = result.dataset
+    table = Table(title="Dataset (stable split)", show_edge=False)
+    for col in ("Category", "Train", "Val", "Test"):
+        table.add_column(col, justify="left" if col == "Category" else "right")
+    for cat, c in ds.class_counts().items():
+        table.add_row(cat, str(c["train"]), str(c["val"]), str(c["test"]))
+    console.print(table)
+    if ds.excluded:
+        console.print(f"[yellow]Not trained (fewer than {cfg.training.min_images_per_category} images, similarity only):[/yellow] "
+                      + ", ".join(f"{k} ({v})" for k, v in ds.excluded.items()))
+    if ds.corrections:
+        console.print(f"User corrections weighted ×{cfg.training.correction_weight}: {ds.corrections}")
+    rec = result.record
+    console.print(f"Chosen regularisation C = {rec.regularization}, fusion weight w = {rec.fusion_weight:.1f} "
+                  "(1.0 = similarity only)")
+
+    t = _eval_table("Test set")
+    _eval_row(t, "Level 0 (similarity)", result.test_baseline)
+    if result.test_current is not None:
+        _eval_row(t, f"current ({registry.active_id if not result.promoted else 'previous'})", result.test_current)
+    _eval_row(t, f"new {rec.id} (Level 1)", result.test_new)
+    console.print(t)
+    if result.promoted:
+        console.print(f"[green]✓ Promoted {rec.id}[/green]: {result.reason}.")
+    else:
+        console.print(f"[yellow]Kept the current model[/yellow]: {rec.id} {result.reason}. "
+                      f"Saved anyway; use [bold]imgsort models use {rec.id}[/bold] to switch.")
+
+
+@app.command()
+def evaluate(ctx: typer.Context) -> None:
+    """Accuracy, confusion matrix and unknown detection for Level 0 and the active model."""
+    state: AppState = ctx.obj
+    cfg = state.load()
+    _require_library(cfg)
+    version = current_model_version(cfg)
+    registry = ModelRegistry(cfg.models_dir)
+    active = registry.active_head(version)
+    with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(default_log_path(cfg.library)) as log:
+        index_data = store.load(version)
+        if len(index_data) == 0:
+            err_console.print("[red]The index is empty.[/red] Run [bold]imgsort index[/bold] first.")
+            raise typer.Exit(code=2)
+        ds = build_dataset(cfg, index_data, log)
+
+    best = None
+    if len(ds.test):
+        ref = without(index_data, set(ds.test.paths))
+        t = _eval_table("Library test split (held out from the index)")
+        base = evaluate_decisions(ds.test.vectors, ds.test.labels, ref, cfg.decision, None, 1.0)
+        _eval_row(t, "Level 0 (similarity)", base)
+        best = base
+        if active is not None:
+            head, rec = active
+            res = evaluate_decisions(ds.test.vectors, ds.test.labels, ref, cfg.decision, head, rec.fusion_weight)
+            _eval_row(t, f"{rec.id} (Level {rec.level})", res)
+            best = res
+        console.print(t)
+    else:
+        console.print("[yellow]No library test split yet[/yellow] (categories need "
+                      f"{cfg.training.min_images_per_category}+ images).")
+
+    known, unknown = external_test_set(cfg)
+    if known or unknown:
+        embedder = _load_embedder(cfg, state.quiet)
+        head, w = _active_model(cfg, embedder, quiet=True)
+        t = _eval_table(f"External test set ({cfg.test_set})")
+        if known:
+            emb = embedder.embed_paths([p for p, _ in known])
+            label_of = dict(known)
+            labels = [label_of[p] for p in emb.paths]  # aligned with emb.vectors
+            base = evaluate_decisions(emb.vectors, labels, index_data, cfg.decision, None, 1.0)
+            _eval_row(t, "Level 0 (similarity)", base)
+            best = base
+            if head is not None:
+                res = evaluate_decisions(emb.vectors, labels, index_data, cfg.decision, head, w)
+                _eval_row(t, "active model", res)
+                best = res
+        console.print(t)
+        if unknown:
+            emb_u = embedder.embed_paths(unknown)
+            u0 = evaluate_unknown(emb_u.vectors, index_data, cfg.decision, None, 1.0)
+            line = f"Unknown detection ({u0.n} images from unseen categories): Level 0 {u0.rate:.1%}"
+            if head is not None:
+                u1 = evaluate_unknown(emb_u.vectors, index_data, cfg.decision, head, w)
+                line += f", active model {u1.rate:.1%}"
+            console.print(line)
+    else:
+        console.print(f"[dim]No external test set at {cfg.test_set} (category folders + _unknown/).[/dim]")
+    if best is not None and state.verbose:
+        _print_confusion(best)
+
+
+models_app = typer.Typer(help="List trained models or choose the active one.", no_args_is_help=True)
+app.add_typer(models_app, name="models")
+
+
+@models_app.command("list")
+def models_list(ctx: typer.Context) -> None:
+    """List trained models."""
+    state: AppState = ctx.obj
+    cfg = state.load()
+    registry = ModelRegistry(cfg.models_dir)
+    if not registry.records:
+        console.print("No trained models yet (Level 0: similarity only). Run [bold]imgsort train[/bold].")
+        return
+    table = Table(show_edge=False)
+    for col in ("", "Model", "Level", "Categories", "Train", "w", "Test acc.", "Level 0 acc.", "Backbone"):
+        table.add_column(col)
+    for r in registry.records:
+        table.add_row(
+            "[green]●[/green]" if r.id == registry.active_id else "", r.id, str(r.level),
+            str(len(r.categories)), str(r.n_train), f"{r.fusion_weight:.1f}",
+            f"{r.metrics.get('test_accuracy', 0):.1%}", f"{r.metrics.get('baseline_test_accuracy', 0):.1%}",
+            r.backbone_version,
+        )
+    console.print(table)
+    if registry.active_id is None:
+        console.print("Active: Level 0 (similarity only)")
+
+
+@models_app.command("use")
+def models_use(ctx: typer.Context, model_id: str = typer.Argument(..., help="Model id (e.g. v2), or 'level0'.")) -> None:
+    """Make a model active, or 'level0' for similarity only."""
+    state: AppState = ctx.obj
+    cfg = state.load()
+    registry = ModelRegistry(cfg.models_dir)
+    if model_id.lower() in ("level0", "none", "off"):
+        registry.deactivate()
+        console.print("[green]✓[/green] Using Level 0 (similarity only).")
+        return
+    try:
+        registry.promote(model_id)
+    except KeyError as exc:
+        err_console.print(f"[red]No model {model_id}.[/red] See [bold]imgsort models list[/bold].")
+        raise typer.Exit(code=2) from exc
+    console.print(f"[green]✓[/green] Active model: {model_id}")

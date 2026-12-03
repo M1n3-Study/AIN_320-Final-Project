@@ -22,6 +22,7 @@ from imgsort.index.store import IndexStore
 from imgsort.ingestion.dedup import build_duplicate_index
 from imgsort.ingestion.filters import has_image_extension
 from imgsort.ingestion.job_queue import SettlingQueue
+from imgsort.model.classifier import ClassifierHead
 from imgsort.model.embedder import Embedder
 from imgsort.pipeline import ApplyReport, ScanReport, ScanTarget, apply_scan, run_scan
 
@@ -120,6 +121,8 @@ def run_watch(
     should_stop: Callable[[], bool],
     on_batch: Callable[[ScanReport, ApplyReport | None], None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    head: ClassifierHead | None = None,
+    fusion_weight: float | None = None,
 ) -> WatchStats:
     """Process stable files from ``queue`` until ``should_stop()`` is true.
 
@@ -144,6 +147,8 @@ def run_watch(
             log=log,
             duplicates=build_duplicate_index(config, store),
             files=ready,
+            head=head,
+            fusion_weight=fusion_weight,
         )
         applied = None
         if not dry_run:

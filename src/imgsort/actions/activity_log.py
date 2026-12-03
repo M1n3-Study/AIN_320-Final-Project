@@ -220,6 +220,15 @@ class ActivityLog:
         ).fetchone()
         return None if row is None else _to_action(row)
 
+    def user_placements(self) -> list[Action]:
+        """Not-undone moves the user decided (review, cluster, merge): the most valuable labels."""
+        rows = self._conn.execute(
+            f"SELECT {_COLUMNS} FROM actions WHERE kind = ? AND decision = 'user' "
+            "AND undone_at IS NULL AND dest_path IS NOT NULL ORDER BY id",
+            (ActionKind.MOVE.value,),
+        ).fetchall()
+        return [_to_action(r) for r in rows]
+
     def recent(self, n: int = 20) -> list[Action]:
         """The ``n`` most recent actions of any kind, newest first."""
         rows = self._conn.execute(

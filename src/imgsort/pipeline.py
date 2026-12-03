@@ -22,6 +22,7 @@ from imgsort.decision.engine import Decision, DecisionResult, classify
 from imgsort.index.store import IndexData, IndexEntry, IndexStore, relative_key
 from imgsort.ingestion.dedup import DuplicateIndex, DuplicateMatch, fingerprint
 from imgsort.ingestion.filters import image_dimensions, too_small
+from imgsort.model.classifier import ClassifierHead
 from imgsort.model.embedder import Embedder
 from imgsort.sources.scanner import scan_folder
 
@@ -133,12 +134,16 @@ def run_scan(
     log: ActivityLog | None = None,
     duplicates: DuplicateIndex | None = None,
     files: list[tuple[Path, ScanTarget]] | None = None,
+    head: ClassifierHead | None = None,
+    fusion_weight: float | None = None,
 ) -> ScanReport:
     """Score every image in ``targets`` and decide where it would go (no file changes).
 
     Args:
         files: Process exactly these files (e.g. from the watcher) instead of
             walking ``targets``.
+        head, fusion_weight: Level 1+ classifier and its tuned weight. Ignored
+            if the head was trained on another backbone version.
         index: Library embeddings; must use the embedder's model version.
         progress: Called with the number of images processed.
         on_total: Called once with the number of images to embed.
@@ -204,7 +209,12 @@ def run_scan(
     targets_by_path = dict(to_embed)
     embedded = embedder.embed_paths([p for p, _ in to_embed], batch_size=batch_size, progress=progress)
     report.errors.update(embedded.failed)
-    results = classify(embedded.vectors, index, config.decision)
+    probs = None
+    if head is not None and head.backbone_version == embedder.model_version and len(embedded.paths):
+        probs = head.probabilities(embedded.vectors)
+    results = classify(
+        embedded.vectors, index, config.decision, probs, fusion_weight if probs is not None else None
+    )
     for path, vec, result in zip(embedded.paths, embedded.vectors, results):
         target = targets_by_path[path]
         report.items.append(

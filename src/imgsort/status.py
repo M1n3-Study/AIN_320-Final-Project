@@ -55,16 +55,22 @@ class Status:
     unsorted_count: int = 0
     categories: list[CategoryStatus] = field(default_factory=list)
     sources: list[SourceStatus] = field(default_factory=list)
+    active_model: str | None = None  # e.g. "v2"
+    model_note: str | None = None  # e.g. trained for another backbone
+    retrain_reasons: list[str] = field(default_factory=list)
 
     @property
     def index_up_to_date(self) -> bool:
         return self.pending_new_or_changed == 0 and self.pending_removed == 0
 
 
-def collect_status(config: Config, config_path: Path) -> Status:
-    """Gather the status overview. Read-only."""
+def collect_status(config: Config, config_path: Path, model_version: str | None = None) -> Status:
+    """Gather the status overview. Read-only.
+
+    ``model_version`` defaults to the configured backbone's version.
+    """
     try:
-        version = model_version_for(config.model.backbone, config.model.image_size)
+        version = model_version or model_version_for(config.model.backbone, config.model.image_size)
     except BackboneError:
         version = "unknown"
     try:
@@ -80,7 +86,7 @@ def collect_status(config: Config, config_path: Path) -> Status:
         backbone=config.model.backbone,
         model_version=version,
         device=device,
-        training_level=0,  # Level 1/2 models arrive in Phase 4
+        training_level=0,
         index_path=index_path,
         index_exists=index_path.is_file(),
     )
@@ -114,6 +120,8 @@ def collect_status(config: Config, config_path: Path) -> Status:
                 1 for f in config.unsorted_path.iterdir() if f.is_file() and has_image_extension(f)
             )
 
+    _model_status(config, status, version)
+
     for src in config.sources:
         found = scan_folder(src.path, config.exclude, recursive=src.recursive)
         status.sources.append(
@@ -128,3 +136,37 @@ def collect_status(config: Config, config_path: Path) -> Status:
             )
         )
     return status
+
+
+def _model_status(config: Config, status: Status, version: str) -> None:
+    """Active model, and whether retraining is suggested (Architecture.md 4.3)."""
+    from imgsort.actions.activity_log import ActivityLog, default_log_path
+    from imgsort.training.registry import ModelRegistry
+
+    registry = ModelRegistry(config.models_dir)
+    rec = registry.active
+    min_n = config.training.min_images_per_category
+    trainable = [c.name for c in status.categories if c.indexed >= min_n]
+    if rec is None:
+        if len(trainable) >= 2:
+            status.retrain_reasons.append(f"{len(trainable)} categories have {min_n}+ images: Level 1 can be trained")
+        return
+    if rec.backbone_version != version:
+        status.model_note = f"{rec.id} was trained for {rec.backbone_version}; not used"
+        status.retrain_reasons.append("the backbone changed since the last training")
+        return
+    status.active_model = rec.id
+    status.training_level = rec.level
+    new_cats = sorted(set(trainable) - set(rec.categories))
+    if new_cats:
+        status.retrain_reasons.append(f"{len(new_cats)} new categories since last training ({', '.join(new_cats)})")
+    if rec.library_size and status.indexed_total >= rec.library_size * 1.2:
+        status.retrain_reasons.append(
+            f"the library grew from {rec.library_size} to {status.indexed_total} images (+20% or more)"
+        )
+    log_path = default_log_path(config.library)
+    if log_path.is_file():
+        with ActivityLog(log_path) as log:
+            corrections = len(log.user_placements())
+        if corrections - rec.corrections >= 50:
+            status.retrain_reasons.append(f"{corrections - rec.corrections} new corrections since last training")

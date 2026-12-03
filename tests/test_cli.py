@@ -314,3 +314,66 @@ def test_version() -> None:
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0
     assert result.output.startswith("imgsort ")
+
+
+def _train_setup(tmp_path, monkeypatch):
+    from imgsort import cli
+    from tests.fakes import FakeEmbedder, make_image
+
+    monkeypatch.setattr(cli, "make_embedder", lambda cfg: FakeEmbedder())
+    monkeypatch.setattr(cli, "current_model_version", lambda cfg: FakeEmbedder.model_version)
+    monkeypatch.chdir(tmp_path)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(
+        "library: lib\nmodels_dir: models\ntest_set: test_set\n"
+        "decision: {scoring: top_k, high_threshold: 0.9, low_threshold: 0.8}\n",
+        encoding="utf-8",
+    )
+    for i in range(14):
+        make_image(tmp_path / "lib" / "Reds" / f"r{i:02d}.png", (240 - 5 * i, 20 + 3 * i, 20))
+        make_image(tmp_path / "lib" / "Blues" / f"b{i:02d}.png", (20, 20 + 3 * i, 240 - 5 * i))
+    make_image(tmp_path / "test_set" / "Reds" / "t.png", (220, 30, 25))
+    make_image(tmp_path / "test_set" / "_unknown" / "grey.png", (128, 128, 128))
+    assert runner.invoke(app, ["--config", str(cfg), "index"]).exit_code == 0
+    return cfg
+
+
+def test_train_evaluate_and_models_commands(tmp_path, monkeypatch) -> None:
+    cfg = _train_setup(tmp_path, monkeypatch)
+    base = ["--config", str(cfg)]
+
+    t = runner.invoke(app, base + ["train", "--force"])
+    assert t.exit_code == 0, t.output
+    assert "Dataset (stable split)" in t.output and "Promoted v1" in t.output
+    assert (tmp_path / "models" / "v1.npz").exists()
+
+    listing = runner.invoke(app, base + ["models", "list"])
+    assert "v1" in listing.output
+
+    e = runner.invoke(app, base + ["-v", "evaluate"])
+    assert e.exit_code == 0, e.output
+    assert "External test set" in e.output and "Unknown detection (1 images" in e.output
+    assert "v1 (Level 1)" in e.output
+
+    st = runner.invoke(app, base + ["status"])
+    assert "trained model v1" in st.output
+
+    assert runner.invoke(app, base + ["models", "use", "level0"]).exit_code == 0
+    assert "Level 0" in runner.invoke(app, base + ["status"]).output
+    assert runner.invoke(app, base + ["models", "use", "v9"]).exit_code == 2
+
+
+def test_train_without_enough_data(tmp_path, monkeypatch) -> None:
+    cfg = _review_setup(tmp_path, monkeypatch)
+    from imgsort import cli
+    from tests.fakes import FakeEmbedder
+
+    monkeypatch.setattr(cli, "current_model_version", lambda c: FakeEmbedder.model_version)
+    r = runner.invoke(app, ["--config", str(cfg), "train"])
+    assert r.exit_code == 2 and "Cannot train" in r.output
+
+
+def test_train_level2_not_yet(tmp_path, monkeypatch) -> None:
+    cfg = _review_setup(tmp_path, monkeypatch)
+    r = runner.invoke(app, ["--config", str(cfg), "train", "--level", "2"])
+    assert r.exit_code == 2 and "Phase 5" in r.output
