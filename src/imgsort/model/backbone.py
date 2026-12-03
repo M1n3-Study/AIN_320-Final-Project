@@ -81,6 +81,21 @@ _TORCHVISION = {
 }
 
 
+def model_version_for(name: str, image_size: int = 224, pretrained: bool = True) -> str:
+    """The model version a backbone would have, without loading it.
+
+    Raises:
+        BackboneError: Unknown backbone name.
+    """
+    if name in _TORCHVISION:
+        tag = _TORCHVISION[name][1].name if pretrained else "random"
+    elif name == "clip_vit_b32":
+        tag = "openai" if pretrained else "random"
+    else:
+        raise BackboneError(f"Unknown backbone {name!r}")
+    return f"{name}/{tag}/s{image_size}"
+
+
 def load_backbone(
     name: str,
     image_size: int = 224,
@@ -132,8 +147,7 @@ def _load_torchvision(
             f"connection to download them once. ({exc})"
         ) from exc
     setattr(model, head_attr, nn.Identity())
-    tag = weights.name if pretrained else "random"
-    version = f"{name}/{tag}/s{image_size}"
+    version = model_version_for(name, image_size, pretrained)
     return model, dim, version, PreprocessSpec(image_size=image_size)
 
 
@@ -158,6 +172,6 @@ def _load_clip(image_size: int, pretrained: bool) -> tuple[nn.Module, int, str, 
         clip_model = open_clip.create_model("ViT-B-32", pretrained=tag)
     except Exception as exc:  # pragma: no cover - network dependent
         raise BackboneError(f"Could not load CLIP ViT-B/32 weights: {exc}") from exc
-    version = f"clip_vit_b32/{tag or 'random'}/s{image_size}"
+    version = model_version_for("clip_vit_b32", image_size, pretrained)
     spec = PreprocessSpec(image_size=image_size, mean=CLIP_MEAN, std=CLIP_STD)
     return _ClipImageEncoder(clip_model), 512, version, spec

@@ -27,6 +27,7 @@ from imgsort.library import init_project
 from imgsort.model.backbone import BackboneError
 from imgsort.model.embedder import Embedder, TorchEmbedder
 from imgsort.pipeline import ScanError, ScanItem, run_scan, scan_targets
+from imgsort.status import collect_status
 
 app = typer.Typer(
     name="imgsort",
@@ -366,3 +367,74 @@ def scan(
     console.print(table)
     if not report.items and not report.errors:
         console.print("[yellow]No images found in the scanned folders.[/yellow]")
+
+
+@app.command()
+def status(ctx: typer.Context) -> None:
+    """Show categories, image counts, model version, index state and sources."""
+    state: AppState = ctx.obj
+    cfg = state.load()
+    st = collect_status(cfg, state.config_path)
+
+    console.print(f"[bold]Config[/bold]   {st.config_path}")
+    lib_note = "" if st.library_exists else "  [red](missing: run imgsort init)[/red]"
+    console.print(f"[bold]Library[/bold]  {st.library}{lib_note}")
+    console.print(
+        f"[bold]Model[/bold]    {st.model_version} on {st.device} · "
+        f"Level {st.training_level} (similarity only, no trained model)"
+    )
+    d = cfg.decision
+    console.print(
+        f"[bold]Decision[/bold] {d.scoring}, auto-sort ≥ {d.high_threshold}, "
+        f"unknown < {d.low_threshold}, margin ≥ {d.min_margin}, "
+        f"min {d.min_category_size} images per category"
+    )
+
+    if st.categories:
+        table = Table(title="Categories", show_edge=False)
+        table.add_column("Category")
+        table.add_column("On disk", justify="right")
+        table.add_column("Indexed", justify="right")
+        table.add_column("Auto-sort")
+        for c in st.categories:
+            usable = "[green]yes[/green]" if c.usable else f"[yellow]no (< {d.min_category_size})[/yellow]"
+            table.add_row(c.name, str(c.on_disk), str(c.indexed), usable)
+        console.print()
+        console.print(table)
+    elif st.library_exists:
+        console.print("\n[yellow]No categories yet.[/yellow] Create category folders in the library.")
+    if st.unsorted_count:
+        console.print(f"{cfg.unsorted_folder}/: {st.unsorted_count} images waiting for review")
+
+    console.print()
+    if not st.index_exists:
+        console.print("[yellow]Index: not built yet.[/yellow] Run [bold]imgsort index[/bold].")
+    elif st.index_up_to_date:
+        console.print(f"[green]✓[/green] Index up to date: {st.indexed_total} images")
+    else:
+        console.print(
+            f"[yellow]Index needs updating:[/yellow] {st.pending_new_or_changed} new or changed, "
+            f"{st.pending_removed} removed. Run [bold]imgsort index[/bold]."
+        )
+    for v in st.other_index_versions:
+        console.print(f"[yellow]Index also holds entries of old model {v}[/yellow] (removed by the next index run)")
+
+    if st.sources:
+        table = Table(title="Sources", show_edge=False)
+        table.add_column("Folder")
+        table.add_column("Action")
+        table.add_column("Mode")
+        table.add_column("Waiting", justify="right")
+        for s in st.sources:
+            folder = str(s.path) + (" [dim](recursive)[/dim]" if s.recursive else "")
+            if not s.exists:
+                waiting = "[red]missing[/red]"
+            elif not s.enabled:
+                waiting = "[dim]disabled[/dim]"
+            else:
+                waiting = str(s.waiting)
+            table.add_row(folder, s.action, s.mode, waiting)
+        console.print()
+        console.print(table)
+    else:
+        console.print("[yellow]No sources configured.[/yellow]")

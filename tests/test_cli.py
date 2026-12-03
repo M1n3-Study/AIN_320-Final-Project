@@ -114,6 +114,23 @@ def test_scan_without_index_fails(tmp_path, monkeypatch) -> None:
     assert "imgsort index" in result.output
 
 
+def test_status_command(tmp_path, monkeypatch) -> None:
+    from tests.fakes import make_image
+
+    monkeypatch.chdir(tmp_path)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(
+        "library: lib\nsources:\n  - path: Downloads\nmodel: {device: cpu}\n", encoding="utf-8"
+    )
+    make_image(tmp_path / "lib" / "Cats" / "a.png")
+    result = runner.invoke(app, ["--config", str(cfg), "status"])
+    assert result.exit_code == 0, result.output
+    assert "Cats" in result.output
+    assert "not built yet" in result.output
+    assert "Level 0" in result.output
+    assert "missing" in result.output  # Downloads does not exist
+
+
 def test_short_name() -> None:
     from imgsort.cli import short_name
 
