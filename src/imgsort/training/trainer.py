@@ -52,10 +52,11 @@ class TrainResult:
 
 def _check(ds: Dataset) -> None:
     if len(ds.categories) < 2:
-        need = ds.categories or list(ds.excluded)
+        too_small = ", ".join(f"{c} ({n})" for c, n in ds.excluded.items()) or "none"
         raise TrainError(
             "Training needs at least two categories with enough images "
-            f"(training.min_images_per_category). Have: {need or 'none'}; too small: {ds.excluded}"
+            f"(training.min_images_per_category). Big enough: {ds.categories or 'none'}; "
+            f"too small: {too_small}"
         )
     for name in ("train", "val", "test"):
         split = getattr(ds, name)
