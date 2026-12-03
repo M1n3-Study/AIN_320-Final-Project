@@ -1,0 +1,33 @@
+# Experiment settings: library built from public datasets by tools/prepare_experiment.py.
+# Use with:  imgsort -c config/experiment.yaml <command>
+# Separate library, models and test set; the dev library (data/library) is untouched.
+
+library: data/experiment/library
+models_dir: models/experiment
+test_set: data/experiment/test_set
+unsorted_folder: _Unsorted
+
+sources:
+  - path: data/experiment/inbox
+    mode: scan
+    recursive: false
+    action: copy                 # copy: the inbox stays intact, so demos can be repeated
+    enabled: true
+
+model:
+  backbone: mobilenet_v3_large
+  image_size: 224
+  device: auto
+
+decision:
+  scoring: centroid
+  top_k: 3
+  high_threshold: 0.40           # start from the dev-library tuning; re-tune with evaluate
+  low_threshold: 0.25
+  min_margin: 0.10
+  fusion_weight: 1.0
+  min_category_size: 3
+  min_probability: 0.5
+
+training:
+  min_images_per_category: 10
