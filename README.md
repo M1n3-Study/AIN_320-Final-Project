@@ -232,7 +232,7 @@ pytest
 
 ## 9. Decisions made
 
-1. **Dataset:** a partial Food-101 library plus unseen categories as unknowns, built by `tools/prepare_experiment.py` (`config/experiment.yaml`). Results in `reports/experiment/`.
+1. **Dataset:** Oxford-IIIT Pet (Cats, Dogs) and part of Food-101 (Foods) for the library and test set, plus Caltech-101 objects as unknown images. Built reproducibly (fixed seed) by `python tools/prepare_experiment.py` (`config/experiment.yaml`). The datasets are not in the repository (too large; downloaded by the tool). Results in `reports/experiment/`.
 2. **Backbones:** MobileNetV3-Large (default), EfficientNet-B0 and ResNet-50 compared. CLIP ViT-B/32 is supported as an option (`model.backbone: clip_vit_b32`).
 3. **Sources:** each source chooses `move` or `copy` in config. Use `copy` for folders where an app expects the file to stay (e.g. Telegram downloads).
 4. **OS:** cross-platform (Linux, Windows with `setup.bat`, macOS).
