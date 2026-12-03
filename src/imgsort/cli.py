@@ -43,7 +43,8 @@ from imgsort.training.registry import ModelRegistry
 from imgsort.model.backbone import model_version_for
 from imgsort.training.dataset import build_dataset, without
 from imgsort.training.evaluate import EvalResult, evaluate as evaluate_decisions, evaluate_unknown, external_test_set
-from imgsort.training.trainer import TrainError, train_level1
+from imgsort.training.trainer import TrainError, train_level1, train_level2
+import torch
 from imgsort.actions.categories import merge_categories, rename_category
 from imgsort.actions.mover import MoveError
 from imgsort.decision.clustering import propose_groups
@@ -79,8 +80,15 @@ class AppState:
 
 
 def make_embedder(config: Config) -> Embedder:
-    """Build the embedder for this config (tests replace this with a fake)."""
-    return TorchEmbedder.from_config(config.model)
+    """Build the embedder for this config and the active model (tests replace this with a fake).
+
+    If the active model is Level 2 (or a head trained on it), its fine-tuned
+    backbone weights are loaded.
+    """
+    weights, version = ModelRegistry(config.models_dir).active_backbone(
+        config.model.backbone, config.model.image_size
+    )
+    return TorchEmbedder.from_config(config.model, weights_file=weights, version=version)
 
 
 def _load_embedder(config: Config, quiet: bool) -> Embedder:
@@ -94,8 +102,9 @@ def _load_embedder(config: Config, quiet: bool) -> Embedder:
 
 
 def current_model_version(config: Config) -> str:
-    """Model version of the configured backbone, without loading it (tests replace this)."""
-    return model_version_for(config.model.backbone, config.model.image_size)
+    """Model version the app embeds with (active fine-tuned backbone or the configured
+    pretrained one), without loading the model (tests replace this)."""
+    return ModelRegistry(config.models_dir).active_backbone(config.model.backbone, config.model.image_size)[1]
 
 
 def _active_model(config: Config, embedder: Embedder, quiet: bool):
@@ -1047,19 +1056,51 @@ def _print_confusion(r: EvalResult) -> None:
     console.print(table)
 
 
+def _train_level2(cfg: Config, index_data, registry: ModelRegistry, log: ActivityLog, force: bool, quiet: bool):
+    t = cfg.training
+    if not quiet:
+        console.print(
+            f"Level 2: fine-tuning the top {t.unfreeze_blocks} blocks of {cfg.model.backbone} "
+            f"(≤ {t.epochs} epochs, early stopping after {t.early_stopping_patience}, batch {t.batch_size}, "
+            f"mixed precision {'on' if t.mixed_precision else 'off'})"
+        )
+    status = console.status("Preparing...", spinner="dots") if not quiet else nullcontext()
+
+    def on_stage(msg: str) -> None:
+        if not quiet:
+            status.update(msg[:1].upper() + msg[1:] + "...")
+
+    def on_epoch(row: dict) -> None:
+        if not quiet:
+            console.print(
+                f"  epoch {row['epoch']:>2}  loss {row['train_loss']:.3f}  "
+                f"val acc {row['val_accuracy']:.1%}  ({row['seconds']:.0f}s)"
+            )
+
+    with status:
+        result = train_level2(cfg, index_data, registry, log, force=force, on_epoch=on_epoch, on_stage=on_stage)
+    ft = result.finetune
+    console.print(
+        f"Fine-tuning took {ft.seconds:.0f}s on {ft.device}; best epoch {ft.best_epoch} "
+        f"(val acc {ft.best_val_accuracy:.1%}){', stopped early' if ft.stopped_early else ''}"
+    )
+    return result
+
+
 @app.command()
 def train(
     ctx: typer.Context,
-    level: int = typer.Option(1, "--level", min=1, max=2, help="1: classification head on cached embeddings."),
+    level: int = typer.Option(
+        1, "--level", min=1, max=2,
+        help="1: classification head on cached embeddings (seconds). "
+             "2: fine-tune the top backbone blocks on the images (minutes on a GPU).",
+    ),
     force: bool = typer.Option(False, "--force", help="Promote the new model even if it is not better."),
 ) -> None:
     """Train a model on the library and promote it if it beats the current one."""
     state: AppState = ctx.obj
     cfg = state.load()
     _require_library(cfg)
-    if level == 2:
-        err_console.print("[yellow]Level 2 (fine-tuning) arrives in Phase 5.[/yellow]")
-        raise typer.Exit(code=2)
     version = current_model_version(cfg)
     registry = ModelRegistry(cfg.models_dir)
     with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(default_log_path(cfg.library)) as log:
@@ -1068,11 +1109,23 @@ def train(
             err_console.print("[red]The index is empty for the current model.[/red] Run [bold]imgsort index[/bold] first.")
             raise typer.Exit(code=2)
         try:
-            with console.status("Training Level 1 head...", spinner="dots") if not state.quiet else nullcontext():
-                result = train_level1(cfg, index_data, registry, log, force=force)
-        except TrainError as exc:
+            if level == 1:
+                with console.status("Training Level 1 head...", spinner="dots") if not state.quiet else nullcontext():
+                    result = train_level1(cfg, index_data, registry, log, force=force)
+            else:
+                result = _train_level2(cfg, index_data, registry, log, force, state.quiet)
+        except (TrainError, BackboneError) as exc:
             err_console.print(f"[red]Cannot train:[/red] {exc}")
             raise typer.Exit(code=2) from exc
+        except torch.cuda.OutOfMemoryError as exc:
+            err_console.print("[red]The GPU ran out of memory.[/red] Halve training.batch_size in the config and try again.")
+            raise typer.Exit(code=2) from exc
+
+        if level == 2 and result.promoted and result.new_index is not None:
+            # New backbone version: rebuild the index with it (hard rule 5).
+            with console.status("Rebuilding the index for the fine-tuned backbone...", spinner="dots") if not state.quiet else nullcontext():
+                report = update_index(cfg, make_embedder(cfg), store, batch_size=cfg.training.batch_size)
+            console.print(f"Index rebuilt for {result.record.backbone_version}: {report.total} images")
 
     ds = result.dataset
     table = Table(title="Dataset (stable split)", show_edge=False)
@@ -1094,7 +1147,7 @@ def train(
     _eval_row(t, "Level 0 (similarity)", result.test_baseline)
     if result.test_current is not None:
         _eval_row(t, f"current ({registry.active_id if not result.promoted else 'previous'})", result.test_current)
-    _eval_row(t, f"new {rec.id} (Level 1)", result.test_new)
+    _eval_row(t, f"new {rec.id} (Level {rec.level})", result.test_new)
     console.print(t)
     if result.promoted:
         console.print(f"[green]✓ Promoted {rec.id}[/green]: {result.reason}.")
@@ -1201,13 +1254,20 @@ def models_use(ctx: typer.Context, model_id: str = typer.Argument(..., help="Mod
     state: AppState = ctx.obj
     cfg = state.load()
     registry = ModelRegistry(cfg.models_dir)
+    before = registry.active_backbone(cfg.model.backbone, cfg.model.image_size)[1]
     if model_id.lower() in ("level0", "none", "off"):
         registry.deactivate()
         console.print("[green]✓[/green] Using Level 0 (similarity only).")
-        return
-    try:
-        registry.promote(model_id)
-    except KeyError as exc:
-        err_console.print(f"[red]No model {model_id}.[/red] See [bold]imgsort models list[/bold].")
-        raise typer.Exit(code=2) from exc
-    console.print(f"[green]✓[/green] Active model: {model_id}")
+    else:
+        try:
+            registry.promote(model_id)
+        except KeyError as exc:
+            err_console.print(f"[red]No model {model_id}.[/red] See [bold]imgsort models list[/bold].")
+            raise typer.Exit(code=2) from exc
+        console.print(f"[green]✓[/green] Active model: {model_id}")
+    after = registry.active_backbone(cfg.model.backbone, cfg.model.image_size)[1]
+    if after != before:
+        console.print(
+            f"[yellow]The backbone changed ({before} → {after}).[/yellow] "
+            "Run [bold]imgsort index[/bold] to rebuild the index before sorting."
+        )

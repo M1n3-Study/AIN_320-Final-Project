@@ -87,6 +87,23 @@ def build_transform(spec: PreprocessSpec) -> transforms.Compose:
     )
 
 
+def build_train_transform(spec: PreprocessSpec) -> transforms.Compose:
+    """Augmented transform for Level 2 training: random crop, flip, colour jitter.
+
+    Same input size and normalisation as :func:`build_transform`, so training
+    and sorting see images the same way (hard rule 6).
+    """
+    return transforms.Compose(
+        [
+            transforms.RandomResizedCrop(spec.image_size, scale=(0.6, 1.0), antialias=True),
+            transforms.RandomHorizontalFlip(),
+            transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=spec.mean, std=spec.std),
+        ]
+    )
+
+
 def preprocess(img: Image.Image, spec: PreprocessSpec) -> torch.Tensor:
     """Turn one image into a ``(3, image_size, image_size)`` float tensor."""
     return build_transform(spec)(to_rgb(img))

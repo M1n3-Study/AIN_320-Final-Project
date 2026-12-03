@@ -373,7 +373,11 @@ def test_train_without_enough_data(tmp_path, monkeypatch) -> None:
     assert r.exit_code == 2 and "Cannot train" in r.output
 
 
-def test_train_level2_not_yet(tmp_path, monkeypatch) -> None:
+def test_train_level2_needs_enough_data(tmp_path, monkeypatch) -> None:
     cfg = _review_setup(tmp_path, monkeypatch)
+    from imgsort import cli
+    from tests.fakes import FakeEmbedder
+
+    monkeypatch.setattr(cli, "current_model_version", lambda c: FakeEmbedder.model_version)
     r = runner.invoke(app, ["--config", str(cfg), "train", "--level", "2"])
-    assert r.exit_code == 2 and "Phase 5" in r.output
+    assert r.exit_code == 2 and "Cannot train" in r.output

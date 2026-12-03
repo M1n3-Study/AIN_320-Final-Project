@@ -10,6 +10,7 @@ with different versions are never compared (hard rule 5).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 from torch import nn
@@ -96,11 +97,34 @@ def model_version_for(name: str, image_size: int = 224, pretrained: bool = True)
     return f"{name}/{tag}/s{image_size}"
 
 
+def finetuned_version(name: str, image_size: int, model_id: str) -> str:
+    """Model version of a Level 2 (fine-tuned) backbone, e.g. ``mobilenet_v3_large/ft-v3/s224``."""
+    return f"{name}/ft-{model_id}/s{image_size}"
+
+
+def top_blocks(backbone: Backbone, n: int) -> list[nn.Module]:
+    """The ``n`` last blocks of a backbone (the ones Level 2 unfreezes).
+
+    Raises:
+        BackboneError: Backbone not supported for fine-tuning (CLIP).
+    """
+    model = backbone.model
+    if backbone.name in ("mobilenet_v3_large", "efficientnet_b0"):
+        blocks = list(model.features)
+    elif backbone.name == "resnet50":
+        blocks = [model.layer1, model.layer2, model.layer3, model.layer4]
+    else:
+        raise BackboneError(f"Level 2 fine-tuning is not supported for {backbone.name}")
+    return blocks[-n:] if n > 0 else []
+
+
 def load_backbone(
     name: str,
     image_size: int = 224,
     device: str | torch.device = "auto",
     pretrained: bool = True,
+    weights_file: Path | None = None,
+    version: str | None = None,
 ) -> Backbone:
     """Load a backbone as a frozen feature extractor in eval mode.
 
@@ -111,6 +135,8 @@ def load_backbone(
         device: ``auto``/``cpu``/``cuda``/``mps`` or a ``torch.device``.
         pretrained: Load pretrained weights (downloaded once, then cached).
             ``False`` gives random weights and is meant for tests only.
+        weights_file: Fine-tuned (Level 2) weights to load on top.
+        version: Model version of those weights (required with ``weights_file``).
 
     Raises:
         BackboneError: Unknown name, missing optional package, or weights
@@ -118,11 +144,20 @@ def load_backbone(
     """
     dev = device if isinstance(device, torch.device) else select_device(device)
     if name in _TORCHVISION:
-        model, dim, version, spec = _load_torchvision(name, image_size, pretrained)
+        model, dim, base_version, spec = _load_torchvision(name, image_size, pretrained)
     elif name == "clip_vit_b32":
-        model, dim, version, spec = _load_clip(image_size, pretrained)
+        model, dim, base_version, spec = _load_clip(image_size, pretrained)
     else:
         raise BackboneError(f"Unknown backbone {name!r}")
+
+    if weights_file is not None:
+        if version is None:
+            raise BackboneError("A fine-tuned weights file needs its model version")
+        try:
+            state = torch.load(weights_file, map_location="cpu", weights_only=True)
+            model.load_state_dict(state)
+        except (OSError, RuntimeError) as exc:
+            raise BackboneError(f"Cannot load fine-tuned weights {weights_file}: {exc}") from exc
 
     model.eval().requires_grad_(False).to(dev)
     return Backbone(
@@ -130,7 +165,7 @@ def load_backbone(
         model=model,
         embedding_dim=dim,
         preprocess=spec,
-        model_version=version,
+        model_version=version if weights_file is not None else base_version,
         device=dev,
     )
 

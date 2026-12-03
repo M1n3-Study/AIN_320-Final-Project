@@ -99,14 +99,22 @@ class TorchEmbedder:
         self._transform = build_transform(backbone.preprocess)
 
     @classmethod
-    def from_config(cls, model_config, pretrained: bool = True) -> "TorchEmbedder":
-        """Build from a :class:`~imgsort.config.ModelConfig`."""
+    def from_config(
+        cls,
+        model_config,
+        pretrained: bool = True,
+        weights_file: Path | None = None,
+        version: str | None = None,
+    ) -> "TorchEmbedder":
+        """Build from a :class:`~imgsort.config.ModelConfig` (optionally with Level 2 weights)."""
         return cls(
             load_backbone(
                 model_config.backbone,
                 image_size=model_config.image_size,
                 device=model_config.device,
                 pretrained=pretrained,
+                weights_file=weights_file,
+                version=version,
             )
         )
 
