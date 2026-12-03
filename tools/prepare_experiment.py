@@ -3,7 +3,8 @@
 Not part of the app: it needs the internet once, to download
 
 - Oxford-IIIT Pet  (cats and dogs; cat breeds have capitalised file names),
-- Food-101         (dishes),
+- Food-101         (dishes; streamed, only the first few dishes are kept,
+                    so the 5 GB archive need not be downloaded in full),
 - Caltech-101      (everyday objects, used as "unknown" images),
 
 into ``data/datasets/``. It then **copies** a reproducible (fixed seed),
@@ -18,6 +19,8 @@ Images in the test set and inbox are never in the library. Downloaded files
 are never modified. Run:
 
     python tools/prepare_experiment.py [--per-class 60] [--test-per-class 30]
+    python tools/prepare_experiment.py --download pets,caltech   # only some downloads
+    python tools/prepare_experiment.py --download food --no-build
 """
 
 from __future__ import annotations
@@ -25,6 +28,8 @@ from __future__ import annotations
 import argparse
 import random
 import shutil
+import tarfile
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,16 +49,70 @@ UNKNOWN_CLASSES = [
 ]
 
 
-def download() -> None:
+FOOD_URL = "http://data.vision.ee.ethz.ch/cvl/food-101.tar.gz"
+FOOD_PARTIAL = DATASETS / "food-101-partial" / "images"
+
+
+def stream_food101(n_dishes: int = 10, per_dish: int = 100, max_bytes: int = 1_500_000_000) -> None:
+    """Stream the Food-101 archive and keep ``per_dish`` images of the first ``n_dishes`` dishes.
+
+    Stops as soon as enough dishes are complete (or after ``max_bytes``), so
+    only part of the 5 GB archive is downloaded. Members are written by hand
+    (dish folder + base name, .jpg only): nothing from the archive decides
+    where files go.
+    """
+    counts: dict[str, int] = {}
+    with urllib.request.urlopen(FOOD_URL, timeout=60) as resp:
+        counted = _CountingReader(resp)
+        with tarfile.open(fileobj=counted, mode="r|gz") as tar:
+            for member in tar:
+                parts = member.name.split("/")
+                if not member.isfile() or len(parts) != 4 or parts[1] != "images" or not parts[3].endswith(".jpg"):
+                    continue
+                dish, name = parts[2], parts[3]
+                if not dish.replace("_", "").isalnum() or counts.get(dish, 0) >= per_dish:
+                    continue
+                if dish not in counts and len(counts) >= n_dishes:
+                    continue
+                data = tar.extractfile(member)
+                if data is None:
+                    continue
+                out = FOOD_PARTIAL / dish / name
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(data.read())
+                counts[dish] = counts.get(dish, 0) + 1
+                if len(counts) >= n_dishes and all(n >= per_dish for n in counts.values()):
+                    break
+                if counted.bytes > max_bytes:
+                    print(f"Stopped at the {max_bytes // 10**6} MB cap", flush=True)
+                    break
+    print(f"Food-101: {sum(counts.values())} images from {len(counts)} dishes, "
+          f"{counted.bytes // 10**6} MB downloaded", flush=True)
+
+
+class _CountingReader:
+    def __init__(self, raw) -> None:
+        self.raw, self.bytes = raw, 0
+
+    def read(self, n: int = -1) -> bytes:
+        chunk = self.raw.read(n)
+        self.bytes += len(chunk)
+        return chunk
+
+
+def download(which: set[str]) -> None:
     from torchvision import datasets
 
     DATASETS.mkdir(parents=True, exist_ok=True)
-    print("Oxford-IIIT Pet ...", flush=True)
-    datasets.OxfordIIITPet(DATASETS, download=True)
-    print("Caltech-101 ...", flush=True)
-    datasets.Caltech101(DATASETS, download=True)
-    print("Food-101 (large) ...", flush=True)
-    datasets.Food101(DATASETS, download=True)
+    if "pets" in which:
+        print("Oxford-IIIT Pet ...", flush=True)
+        datasets.OxfordIIITPet(DATASETS, download=True)
+    if "caltech" in which:
+        print("Caltech-101 ...", flush=True)
+        datasets.Caltech101(DATASETS, download=True)
+    if "food" in which:
+        print("Food-101 (partial, streamed) ...", flush=True)
+        stream_food101()
 
 
 def pets_by_species() -> dict[str, list[Path]]:
@@ -94,8 +153,11 @@ def build(per_class: int, test_per_class: int, inbox_per_class: int, unknown: in
                   for b in {p.name.rsplit("_", 1)[0] for p in files}}
         for species, files in pets.items()
     }
-    food_root = DATASETS / "food-101" / "images"
-    food_groups = {d: sorted((food_root / d).glob("*.jpg")) for d in FOOD_DISHES}
+    full = DATASETS / "food-101" / "images"
+    if full.is_dir():
+        food_groups = {d: sorted((full / d).glob("*.jpg")) for d in FOOD_DISHES}
+    else:  # partial download: whichever dishes came first in the archive
+        food_groups = {d.name: sorted(d.glob("*.jpg")) for d in sorted(FOOD_PARTIAL.iterdir()) if d.is_dir()}
 
     total = per_class + test_per_class + inbox_per_class
     for category, groups in (("Cats", pet_groups["Cats"]), ("Dogs", pet_groups["Dogs"]), ("Foods", food_groups)):
@@ -107,7 +169,19 @@ def build(per_class: int, test_per_class: int, inbox_per_class: int, unknown: in
         copy_all(inbox, OUT / "inbox", category.lower())
         print(f"{category}: library {len(lib)}, test {len(test)}, inbox {len(inbox)}")
 
+    build_unknown(unknown, inbox_per_class)
+
+
+def build_unknown(unknown: int, inbox_per_class: int) -> None:
+    """Add Caltech-101 images as unknown test images and inbox images (can run later)."""
+    rng = random.Random(SEED + 1)
     cal_root = DATASETS / "caltech101" / "101_ObjectCategories"
+    if not cal_root.is_dir():
+        print("Caltech-101 not available yet: skipped unknown images "
+              "(run again later with --download '' --unknown-only)")
+        return
+    if (OUT / "test_set" / "_unknown").is_dir():
+        raise SystemExit("Unknown images already added.")
     cal_groups = {c: sorted((cal_root / c).glob("*.jpg")) for c in UNKNOWN_CLASSES}
     chosen = balanced(cal_groups, unknown + inbox_per_class, rng)
     copy_all(chosen[:unknown], OUT / "test_set" / "_unknown", "unknown")
@@ -121,11 +195,16 @@ def main() -> None:
     ap.add_argument("--test-per-class", type=int, default=30, help="test images per category")
     ap.add_argument("--inbox-per-class", type=int, default=5, help="new images per category for demos")
     ap.add_argument("--unknown", type=int, default=60, help="unknown test images")
-    ap.add_argument("--skip-download", action="store_true")
+    ap.add_argument("--download", default="pets,caltech,food",
+                    help="comma-separated: pets, caltech, food (empty: no downloads)")
+    ap.add_argument("--no-build", action="store_true", help="only download")
+    ap.add_argument("--unknown-only", action="store_true", help="only add the Caltech unknown images")
     args = ap.parse_args()
-    if not args.skip_download:
-        download()
-    build(args.per_class, args.test_per_class, args.inbox_per_class, args.unknown)
+    download({w.strip() for w in args.download.split(",") if w.strip()})
+    if args.unknown_only:
+        build_unknown(args.unknown, args.inbox_per_class)
+    elif not args.no_build:
+        build(args.per_class, args.test_per_class, args.inbox_per_class, args.unknown)
 
 
 if __name__ == "__main__":
