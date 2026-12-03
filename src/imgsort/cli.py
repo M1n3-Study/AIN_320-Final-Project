@@ -1420,3 +1420,7 @@ def report(
         raise typer.Exit(code=2) from exc
     for p in written:
         console.print(f"[green]✓[/green] {p}")
+
+
+if __name__ == "__main__":
+    app()
