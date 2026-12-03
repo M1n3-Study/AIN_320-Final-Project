@@ -20,11 +20,13 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, T
 from rich.table import Table
 
 from imgsort.config import Config, ConfigError, load_config, resolve_config_path
+from imgsort.decision.engine import Decision, Reason
 from imgsort.index.indexer import IndexPlan, update_index
 from imgsort.index.store import IndexStore, default_index_path
 from imgsort.library import init_project
 from imgsort.model.backbone import BackboneError
 from imgsort.model.embedder import Embedder, TorchEmbedder
+from imgsort.pipeline import ScanError, ScanItem, run_scan, scan_targets
 
 app = typer.Typer(
     name="imgsort",
@@ -229,3 +231,138 @@ def index(
             "[yellow]The index is empty.[/yellow] Put example images in category folders inside "
             f"{cfg.library}."
         )
+
+
+_DECISION_STYLE = {
+    Decision.AUTO_SORT: "green",
+    Decision.UNCERTAIN: "yellow",
+    Decision.UNKNOWN: "red",
+}
+
+_REASON_TEXT = {
+    Reason.LOW_SIMILARITY: "no confident match",
+    Reason.BETWEEN_THRESHOLDS: "uncertain",
+    Reason.SMALL_MARGIN: "uncertain: top categories too close",
+    Reason.CATEGORY_TOO_SMALL: "uncertain: category has too few images",
+    Reason.EMPTY_INDEX: "no categories",
+}
+
+
+def short_name(name: str, max_len: int = 48) -> str:
+    """Shorten a long file name in the middle, keeping its start and extension."""
+    if len(name) <= max_len:
+        return name
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        stem, ext = name, ""
+    tail = f"…{dot}{ext}"
+    return stem[: max(1, max_len - len(tail))] + tail
+
+
+def _print_item(item: ScanItem, cfg: Config, verbose: bool) -> None:
+    r = item.result
+    style = _DECISION_STYLE[r.decision]
+    name = item.path.name if verbose else short_name(item.path.name)
+    console.print(f"[bold]\\[image][/bold] {name}   [dim]({item.source})[/dim]")
+    scores = " │ ".join(f"{c.category} {c.score:.3f}" for c in r.top)
+    console.print(f"        {scores}")
+    dest = f"{item.destination.relative_to(cfg.library).as_posix()}/"
+    if r.decision == Decision.AUTO_SORT:
+        line = f"→ would move to {dest}"
+    else:
+        line = f"→ {_REASON_TEXT[r.reason]} → {dest}"
+    if verbose and r.margin is not None:
+        line += f"  [dim](best {r.best:.3f}, margin {r.margin:.3f})[/dim]"
+    console.print(f"        [{style}]{line}[/{style}]")
+
+
+@app.command()
+def scan(
+    ctx: typer.Context,
+    folder: Optional[Path] = typer.Argument(
+        None, help="Scan only this folder (e.g. a USB drive) instead of the configured sources."
+    ),
+    dry_run: bool = typer.Option(
+        True, "--dry-run/--apply", help="Show what would happen without moving files."
+    ),
+    batch_size: int = typer.Option(32, "--batch-size", min=1, help="Images per model batch."),
+) -> None:
+    """Sort images from the sources (Phase 1: dry-run only, nothing is moved)."""
+    state: AppState = ctx.obj
+    if not dry_run:
+        err_console.print(
+            "[red]--apply is not available yet.[/red] Moving files arrives in Phase 2; "
+            "use --dry-run to preview."
+        )
+        raise typer.Exit(code=2)
+    cfg = state.load()
+    _require_library(cfg)
+    try:
+        targets = scan_targets(cfg, folder)
+    except ScanError as exc:
+        err_console.print(f"[red]Scan failed:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+    if not targets:
+        err_console.print("[red]No enabled sources.[/red] Add one to the config or pass a FOLDER.")
+        raise typer.Exit(code=2)
+
+    embedder = _load_embedder(cfg, state.quiet)
+    with IndexStore(default_index_path(cfg.library)) as store:
+        index_data = store.load(embedder.model_version)
+        other_versions = [v for v in store.model_versions() if v != embedder.model_version]
+    if len(index_data) == 0 and other_versions:
+        err_console.print(
+            f"[red]Scan failed:[/red] the index was built with {other_versions[0]}, but the model is "
+            f"{embedder.model_version}. Run [bold]imgsort index[/bold] to rebuild it."
+        )
+        raise typer.Exit(code=2)
+
+    progress = Progress(
+        TextColumn("Scanning"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeRemainingColumn(),
+        console=console,
+        disable=state.quiet,
+        transient=True,
+    )
+    task = progress.add_task("scan", total=0)
+    try:
+        with progress:
+            report = run_scan(
+                cfg,
+                embedder,
+                index_data,
+                targets,
+                batch_size=batch_size,
+                progress=lambda n: progress.advance(task, n),
+                on_total=lambda total: progress.update(task, total=total),
+            )
+    except ScanError as exc:
+        err_console.print(f"[red]Scan failed:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    if not state.quiet:
+        console.print("[bold cyan]DRY RUN[/bold cyan]: no files are moved.\n")
+        for item in report.items:
+            _print_item(item, cfg, state.verbose)
+    for path in report.missing_folders:
+        err_console.print(f"[yellow]Source folder not found:[/yellow] {path}")
+    for path, err in report.errors.items():
+        err_console.print(f"[yellow]Error:[/yellow] {path.name}: {err}")
+    if state.verbose:
+        for path, why in report.skipped.items():
+            console.print(f"[dim]Skipped {path.name}: {why}[/dim]")
+
+    table = Table(title="Summary (dry run)", show_edge=False)
+    table.add_column("Result")
+    table.add_column("Images", justify="right")
+    table.add_row("[green]Would auto-sort[/green]", str(report.count(Decision.AUTO_SORT)))
+    table.add_row("[yellow]Uncertain → _Unsorted[/yellow]", str(report.count(Decision.UNCERTAIN)))
+    table.add_row("[red]Unknown → _Unsorted[/red]", str(report.count(Decision.UNKNOWN)))
+    table.add_row("Skipped", str(len(report.skipped)))
+    table.add_row("Errors", str(len(report.errors)))
+    console.print()
+    console.print(table)
+    if not report.items and not report.errors:
+        console.print("[yellow]No images found in the scanned folders.[/yellow]")

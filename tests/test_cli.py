@@ -70,6 +70,60 @@ def test_index_without_library_fails(tmp_path, monkeypatch) -> None:
     assert "imgsort init" in result.output
 
 
+def test_scan_dry_run_command(tmp_path, monkeypatch) -> None:
+    from imgsort import cli
+    from tests.fakes import FakeEmbedder, make_image
+
+    monkeypatch.setattr(cli, "make_embedder", lambda cfg: FakeEmbedder())
+    monkeypatch.chdir(tmp_path)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(
+        "library: lib\nsources:\n  - path: Downloads\n"
+        "decision: {high_threshold: 0.95, low_threshold: 0.8}\n",
+        encoding="utf-8",
+    )
+    for i in range(3):
+        make_image(tmp_path / "lib" / "Reds" / f"{i}.png", (230 - 10 * i, 20, 20))
+    new = make_image(tmp_path / "Downloads" / "new.png", (225, 25, 20))
+
+    assert runner.invoke(app, ["--config", str(cfg), "index"]).exit_code == 0
+    result = runner.invoke(app, ["--config", str(cfg), "scan", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert "DRY RUN" in result.output
+    assert "new.png" in result.output and "would move to Reds/" in result.output
+    assert new.exists()
+
+
+def test_scan_apply_not_available_yet(tmp_path) -> None:
+    result = runner.invoke(app, ["--config", str(tmp_path / "c.yaml"), "scan", "--apply"])
+    assert result.exit_code == 2
+    assert "Phase 2" in result.output
+
+
+def test_scan_without_index_fails(tmp_path, monkeypatch) -> None:
+    from imgsort import cli
+    from tests.fakes import FakeEmbedder
+
+    monkeypatch.setattr(cli, "make_embedder", lambda cfg: FakeEmbedder())
+    monkeypatch.chdir(tmp_path)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("library: lib\nsources:\n  - path: Downloads\n", encoding="utf-8")
+    (tmp_path / "lib").mkdir()
+    result = runner.invoke(app, ["--config", str(cfg), "scan"])
+    assert result.exit_code == 2
+    assert "imgsort index" in result.output
+
+
+def test_short_name() -> None:
+    from imgsort.cli import short_name
+
+    assert short_name("cat.webp") == "cat.webp"
+    long = "a-cute-and-beautiful-orange-tabby-cat-with-curious-eyes-photo.webp"
+    out = short_name(long, max_len=30)
+    assert len(out) == 30 and out.endswith("….webp") and out.startswith("a-cute")
+    assert len(short_name("x" * 100, max_len=20)) == 20
+
+
 def test_version() -> None:
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0
