@@ -1165,6 +1165,7 @@ def evaluate(ctx: typer.Context) -> None:
     version = current_model_version(cfg)
     registry = ModelRegistry(cfg.models_dir)
     active = registry.active_head(version)
+    sim_label = "Level 0 (similarity)" if "/ft-" not in version else "Similarity only (fine-tuned)"
     with IndexStore(default_index_path(cfg.library)) as store, ActivityLog(default_log_path(cfg.library)) as log:
         index_data = store.load(version)
         if len(index_data) == 0:
@@ -1177,7 +1178,7 @@ def evaluate(ctx: typer.Context) -> None:
         ref = without(index_data, set(ds.test.paths))
         t = _eval_table("Library test split (held out from the index)")
         base = evaluate_decisions(ds.test.vectors, ds.test.labels, ref, cfg.decision, None, 1.0)
-        _eval_row(t, "Level 0 (similarity)", base)
+        _eval_row(t, sim_label, base)
         best = base
         if active is not None:
             head, rec = active
@@ -1199,7 +1200,7 @@ def evaluate(ctx: typer.Context) -> None:
             label_of = dict(known)
             labels = [label_of[p] for p in emb.paths]  # aligned with emb.vectors
             base = evaluate_decisions(emb.vectors, labels, index_data, cfg.decision, None, 1.0)
-            _eval_row(t, "Level 0 (similarity)", base)
+            _eval_row(t, sim_label, base)
             best = base
             if head is not None:
                 res = evaluate_decisions(emb.vectors, labels, index_data, cfg.decision, head, w)
