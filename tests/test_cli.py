@@ -1,10 +1,19 @@
 """Tests for the CLI skeleton (imgsort.cli)."""
 
+import pytest
 from typer.testing import CliRunner
 
+from imgsort import cli
 from imgsort.cli import app
 
 runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _wide_console(monkeypatch) -> None:
+    """Fixed wide console: output must not depend on the terminal running pytest."""
+    monkeypatch.setattr(cli.console, "_width", 200)
+    monkeypatch.setattr(cli.err_console, "_width", 200)
 
 
 def test_help_lists_global_options() -> None:
